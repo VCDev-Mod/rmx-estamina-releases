@@ -1,18 +1,5 @@
 # Changelog
 
-## 1.7.12 — enemy-gated sprint and roll delay
-- Restores the enemy-proximity gate from v1.7.10: Cost: Sprint only drains while an Enemy_* actor is inside the configurable Sprint: Enemy Range (8 m by default).
-- Uses Longshot's actual player.state().gait === "sprint" for movement detection; no L3/R3 button polling.
-- A detected Rolling animation delays sprint charging until 0.5 s after the roll. Direct Longshot Sprint (L3), with no preceding roll, charges immediately.
-- Keeps the 1 s bounded airborne grace and adds diagnostic events for roll detection, sprint origin/delay, and enemy-range transitions.
-
-## 1.7.11 — Longshot sprint gait detection
-- Detects Longshot/native sprint through `player.state().gait === "sprint"` rather than requiring a preceding `Rolling` animation or a speed threshold in `Walk/Move`.
-- Removes the nearby-enemy condition: sprint stamina drains whenever the actual sprint gait is active and the F1 `Cost: Sprint` option is enabled.
-- Keeps a short airborne grace through jumps/landings, and logs gait transitions for the next diagnostic review.
-- Declares `requires = ["player.state.gait"]`; requires Longshot 4.3.1 or newer.
-
-
 ## 1.7.10 — Animation-driven ranged stamina
 - Removed ZL from ranged stamina activation and release; pull, shot and release are detected from Link's animation states.
 - Added `BowChargeUpper` so the loaded session survives the upper-body animation used while moving.

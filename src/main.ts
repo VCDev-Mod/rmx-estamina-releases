@@ -176,7 +176,6 @@ type DiagnosticEventLine = { clock: number; text: string };
 const diagnosticEvents: DiagnosticEventLine[] = [];
 const pendingContinuousSpend: Record<string, number> = {};
 let pendingRegen = 0, diagnosticLastRanged = "—";
-let diagnosticLastGait: string | null = null;
 let diagnosticMode = "?", diagnosticMap = "?", diagnosticAge = "?";
 let diagnosticBehaviour = "?", diagnosticBody = "?", diagnosticVoice = "?", diagnosticLife = "?", diagnosticPosition = "?";
 let diagnosticSpeed: { horizontal: number; vertical: number; total: number } | null = null;
@@ -372,26 +371,26 @@ let sprintCostEnabled = false;
 let sprintCostPerSecond = 1;
 let hylianGuardCost = 1;
 let attackNoChargeCost = 3;
-// Sprint uses Longshot's real gait state; controller buttons are never read.
-// A recent roll delays the roll-to-sprint cost by 0.5 s; direct Longshot Sprint is immediate.
-const SPRINT_GRACE = 1.0;
-const SPRINT_KEEP = 4.7;
-const SPRINT_ROLL_WINDOW = 2.5;
-const SPRINT_ROLL_DELAY = 0.5;
-const SPRINT_ENEMY_POLL = 0.15;
-let sprintEnemyRange = 8;
-let rollStartedAt = -Infinity;
-let sprintChargeAt = -Infinity;
-let enemyNear = false;
-let enemyPollRemaining = 0;
-let sprintFastAt = -Infinity;
-let sprintCharging = false;
-let sprintActive = false;
+// Horizontal speed (m/s) above which Link walking counts as sprint.
+const SPRINT_SPEED = 4.9;
 // A Charge behaviour seen up to this time before the hit counts as a charge.
 const CHARGE_RECENT = 1.0;
 let lastChargeBehaviourAt = -Infinity;
-// Climbing and automatic wall release.
+// Sprint, climbing and automatic wall release.
+const SPRINT_ROLL_WINDOW = 2.5;   // seconds after rolling in which fast walking becomes sprint
+const SPRINT_STOP = 1.5;          // below this Link has stopped: sprint ends immediately
+const SPRINT_GRACE = 1.0;         // s without sprint speed before the session ends (obstacles)
+let sprintFastAt = -Infinity;
+// Sprint only costs stamina with an enemy (Enemy_*) within sprintEnemyRange metres of Link.
+const SPRINT_ENEMY_POLL = 0.15;   // s between actor lookups
+let sprintEnemyRange = 8;
+let enemyNear = false;
+let enemyPollRemaining = 0;
+let sprintCharging = false;       // sprint active AND enemy nearby: charges and blinks
+const SPRINT_KEEP = 4.7;          // speed that keeps the session alive: normal walking on the stick reaches ~4.5 m/s
 const CLIMB_MOVE_MIN = 0.05;      // m/s: standing still on the wall costs nothing
+let rollStartedAt = -Infinity;
+let sprintActive = false;
 let wallLockedNow = false;        // on the wall with the bar empty: releases with B and locks the analog stick
 let wallReleaseSent = false;
 const WALL_RELEASE_DELAY = 2.0;   // s on the wall with the bar empty before releasing automatically
@@ -843,11 +842,6 @@ function Stamina() {
   useFrame((frame) => {
     try {
       const ps = playerState();
-      const playerGait = (ps as (PlayerSnapshot & { gait?: string | null }) | null)?.gait ?? null;
-      if (diagnosticsEnabled && playerGait !== diagnosticLastGait) {
-        diagnosticLastGait = playerGait;
-        addDiagnosticEvent(st.clock, `Marcha do Link: ${playerGait ?? "indisponível"}`);
-      }
       sampleDiagnosticSpeed(ps?.position, frame.dt);
       diagnosticReadWindowSeconds += frame.dt;
       if (diagnosticReadWindowSeconds >= 5) {
@@ -1049,89 +1043,52 @@ function Stamina() {
         // Hylian Shield: each detected block (CrouchGuardFailHit body) charges 1.
         if (entered && bodyName === "CrouchGuardFailHit") spendSegments(st, hylianGuardCost, "hylian-shield-block");
 
-        // Sprint (F1 toggle): the gait identifies the real dash, not a controller button.
-        // A roll seen shortly before sprint adds a 0.5 s delay; direct Longshot Sprint (L3) is immediate.
-        if (entered && bodyName === "Rolling") {
-          rollStartedAt = st.clock;
-          sprintActive = false;
-          sprintChargeAt = -Infinity;
-          if (diagnosticsEnabled) addDiagnosticEvent(st.clock, "Rolamento detectado: aguardando possível sprint por 0,5 s");
-        }
+        // Sprint (F1 toggle): only after rolling and walking fast (roll button held).
+        // Aiming never counts. The session continues while the speed stays high.
+        if (entered && bodyName === "Rolling") rollStartedAt = st.clock;
         const aiming = (behaviour ?? "").startsWith("LockOn") || rangedBow.isDraining();
+        // Jumping, stepping up and falling during sprint do not end the session.
         const airborne = behaviour === "Jump" || behaviour === "Land" || behaviour === "Fall" || bodyName === "Jump" || bodyName === "Land" || bodyName === "Fall";
+        const onFoot = behaviour === "Walk" && bodyName === "Move";
+        const walking = !aiming && sp !== null && (onFoot || (sprintActive && airborne));
         const horiz = sp?.horiz ?? 0;
-        const sprintGaitNow = playerGait === "sprint";
-        const sprintAirborneGrace = sprintActive && airborne && horiz >= SPRINT_KEEP && st.clock - sprintFastAt <= SPRINT_GRACE;
-
-        if (!sprintCostEnabled || aiming) {
+        // Session: starts with rolling + fast walking and continues while the speed stays high.
+        // Short speed drops (obstacles) only end the session after SPRINT_GRACE.
+        if (!sprintCostEnabled || !walking || horiz < SPRINT_STOP) {
           sprintActive = false;
-          sprintChargeAt = -Infinity;
-          enemyNear = false;
-          enemyPollRemaining = 0;
-        } else if (sprintGaitNow) {
-          if (!sprintActive) {
-            const sinceRoll = st.clock - rollStartedAt;
-            const startedAfterRoll = sinceRoll >= 0 && sinceRoll <= SPRINT_ROLL_WINDOW;
-            sprintChargeAt = startedAfterRoll ? rollStartedAt + SPRINT_ROLL_DELAY : st.clock;
-            rollStartedAt = -Infinity; // consume this roll so a later direct sprint is not delayed
-            if (diagnosticsEnabled) {
-              addDiagnosticEvent(
-                st.clock,
-                startedAfterRoll
-                  ? "Sprint iniciado após rolamento: cobrança liberada 0,5 s após o roll"
-                  : "Sprint iniciado diretamente: cobrança sem atraso"
-              );
-            }
-          }
+        } else if (horiz >= SPRINT_SPEED && (sprintActive || st.clock - rollStartedAt <= SPRINT_ROLL_WINDOW)) {
           sprintActive = true;
           sprintFastAt = st.clock;
-        } else if (sprintAirborneGrace) {
-          // Preserve the last actual sprint timestamp; do not renew the airborne grace.
-        } else if (sprintActive && st.clock - sprintFastAt > SPRINT_GRACE) {
-          sprintActive = false;
-          sprintChargeAt = -Infinity;
+        } else if (sprintActive && horiz >= SPRINT_KEEP) {
+          sprintFastAt = st.clock;
         }
-
-        const sprintingNow = sprintCostEnabled && !aiming && (sprintGaitNow || sprintAirborneGrace);
-        // The restored enemy gate is polled only during a real sprint session and after its roll delay.
-        if (!sprintingNow || st.clock < sprintChargeAt) {
+        if (sprintActive && st.clock - sprintFastAt > SPRINT_GRACE) sprintActive = false;
+        // Charges only with an enemy nearby (checked every 0.15 s, only while sprint is active).
+        if (!sprintActive) {
           enemyNear = false;
           enemyPollRemaining = 0;
         } else {
           enemyPollRemaining -= frame.dt;
           if (enemyPollRemaining <= 0) {
             enemyPollRemaining = SPRINT_ENEMY_POLL;
-            const wasEnemyNear = enemyNear;
             enemyNear = false;
             try {
               const pos = ps?.position;
-              if (pos) {
-                enemyNear = list({
-                  typePrefix: "Enemy_",
-                  near: { position: pos, within: sprintEnemyRange },
-                  limit: 1,
-                }).length > 0;
-              }
+              if (pos) enemyNear = list({ typePrefix: "Enemy_", near: { position: pos, within: sprintEnemyRange }, limit: 1 }).length > 0;
             } catch (_e) {
               enemyNear = false;
             }
-            if (diagnosticsEnabled && enemyNear !== wasEnemyNear) {
-              addDiagnosticEvent(
-                st.clock,
-                enemyNear
-                  ? "Sprint: inimigo detectado no raio (" + sprintEnemyRange + " m)"
-                  : "Sprint: nenhum inimigo no raio configurado"
-              );
-            }
           }
         }
-
+        // The grace period keeps the sprint session alive across brief obstacles, but it
+        // must not keep charging once Link is no longer moving at sprint speed.
+        const sprintingNow = sprintActive && walking && horiz >= SPRINT_SPEED;
         const wasSprintCharging = sprintCharging;
-        sprintCharging = sprintingNow && st.clock >= sprintChargeAt && enemyNear;
+        sprintCharging = sprintingNow && enemyNear;
         if (sprintCharging) {
           spendSegments(st, sprintCostPerSecond * frame.dt, "sprint");
-        } else if (wasSprintCharging) {
-          // Stop charging immediately when sprint ends or Link leaves the enemy radius.
+        } else if (wasSprintCharging && !sprintingNow) {
+          // Sprint is the exception to the normal regen delay: resume on the next frame.
           st.idle = cfg.regenDelay;
         }
 
@@ -1177,12 +1134,7 @@ function Stamina() {
         wallLockedTime = 0;
         sprintActive = false;
         sprintCharging = false;
-        sprintFastAt = -Infinity;
-        sprintChargeAt = -Infinity;
-        rollStartedAt = -Infinity;
         enemyNear = false;
-        enemyPollRemaining = 0;
-        diagnosticLastGait = null;
         rangedCancelRequested = false;
         diagnosticLastRangedAnimationSignature = "";
         if (rangedBow.isDraining()) stopExternalHold(st);
