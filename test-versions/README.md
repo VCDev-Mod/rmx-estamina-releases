@@ -11,6 +11,7 @@ The release repository preserves selected test builds as independent branches. T
 | 1.7.9 ranged lifecycle | [test-v1.7.9-ranged-lifecycle-fix.1](https://github.com/VCDev-Mod/rmx-estamina-releases/tree/test-v1.7.9-ranged-lifecycle-fix.1) | Ranged aiming, release, and shot lifecycle. |
 | 1.7.10 animation ranged | [test-v1.7.10-animation-ranged-tracking.1](https://github.com/VCDev-Mod/rmx-estamina-releases/tree/test-v1.7.10-animation-ranged-tracking.1) | Animation-driven bow/slingshot tracking. |
 | 1.7.11 sprint gait | [test-v1.7.11-sprint-gait-fix.1](https://github.com/VCDev-Mod/rmx-estamina-releases/tree/test-v1.7.11-sprint-gait-fix.1) | Sprint detection through Longshot gait state. |
+| 1.7.12 package snapshot | [test-package-1.7.7-test.1](https://github.com/VCDev-Mod/rmx-estamina-releases/tree/test-package-1.7.7-test.1) | Original test package directory layout, preserved as a separate package-only branch. |
 | 1.7.12 sprint enemy and roll delay | [test-v1.7.12-sprint-enemy-roll-delay.1](https://github.com/VCDev-Mod/rmx-estamina-releases/tree/test-v1.7.12-sprint-enemy-roll-delay.1) | Enemy proximity gate, 0.5 s post-roll delay, and immediate direct sprint path. |
 
 ## Download
