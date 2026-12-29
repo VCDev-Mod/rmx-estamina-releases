@@ -1,20 +1,18 @@
-// Bow and slingshot stamina follows Link's ranged animation lifecycle.
-// Animation states start/stop the hold; ammo decrease is a fallback shot signal.
-// Controller buttons are deliberately not used to decide stamina costs.
-
-export type RangedWeapon = "slingshot" | "bow";
+// Bow and slingshot stamina follows the loaded-projectile lifecycle.
+// Pulling charges one segment immediately; continuous drain begins after the ranged delay.
+// The loaded session survives walking and dodging, and ends on the shot animation,
+// an ammunition decrease, or B stowing the projectile.
 
 export type RangedEvent =
-  | { type: "hold-start"; weapon: RangedWeapon; chargeInitial: boolean }
-  | { type: "drain-stop"; weapon: RangedWeapon }
-  | { type: "shot"; weapon: RangedWeapon; signal: "animation" | "ammo"; chargeRequired: boolean }
-  | { type: "hold-release"; weapon: RangedWeapon }
-  | { type: "stow"; weapon: RangedWeapon };
+  | { type: "hold-start" }   // charge 1 segment and begin delayed continuous hold drain
+  | { type: "drain-stop" };  // stop continuous drain; no additional shot cost
 
 export interface RangedAmmoSnapshot {
   slingshot: number | null;
   bow: number | null;
 }
+
+type RangedWeapon = "slingshot" | "bow";
 
 interface RangedSets {
   readonly slingshotCharge: readonly string[];
@@ -22,59 +20,45 @@ interface RangedSets {
   readonly shoot: readonly string[];
 }
 
-// A short missing-animation grace bridges one-frame animation transitions. The upper
-// charge animation is also tracked so walking and dodging do not end a loaded session.
-const PULL_ANIMATION_GRACE = 0.35;
-
 export class RangedTracker {
   private lastPulling = false;
-  private lastShooting = false;
   private projectileLoaded = false;
   private draining = false;
   private loadedWeapon: RangedWeapon | null = null;
   private lastAmmo: RangedAmmoSnapshot | null = null;
-  private waitForPullReset = false;
-  private missingPullSeconds = 0;
-  private paidShotPending = false;
-  private pendingShotWeapon: RangedWeapon | null = null;
 
   constructor(private readonly sets: RangedSets) {}
 
-  isDraining(): boolean { return this.draining; }
-  hasLoadedProjectile(): boolean { return this.projectileLoaded || this.paidShotPending; }
-  getLoadedWeapon(): RangedWeapon | null { return this.loadedWeapon ?? this.pendingShotWeapon; }
+  isDraining(): boolean {
+    return this.draining;
+  }
+
+  hasLoadedProjectile(): boolean {
+    return this.projectileLoaded;
+  }
 
   private stopSession(out: RangedEvent[]): void {
-    if (this.draining && this.loadedWeapon !== null) {
-      out.push({ type: "drain-stop", weapon: this.loadedWeapon });
-    }
+    if (this.draining) out.push({ type: "drain-stop" });
     this.projectileLoaded = false;
     this.draining = false;
     this.loadedWeapon = null;
-    this.missingPullSeconds = 0;
   }
 
-  // B is an explicit stow action, not a stamina trigger.
+  // B puts away the loaded projectile without requiring Link to leave the aim state.
   stowProjectile(): RangedEvent[] {
     const out: RangedEvent[] = [];
-    const weapon = this.loadedWeapon ?? this.pendingShotWeapon;
-    const wasLoaded = this.projectileLoaded || this.paidShotPending;
     this.stopSession(out);
-    if (wasLoaded && weapon !== null) {
-      this.waitForPullReset = true;
-      this.paidShotPending = false;
-      this.pendingShotWeapon = null;
-      out.push({ type: "stow", weapon });
-    }
     return out;
   }
 
+  // All animation slots are checked because movement can occupy the body slot while
+  // ranged animations are layered elsewhere. Ammunition is an independent shot signal:
+  // if the game does not expose the shot animation during movement, the inventory delta
+  // still ends the loaded-projectile session.
   update(
     bodyName: string,
     allSlotNames: readonly string[] = [],
     ammo: RangedAmmoSnapshot | null = null,
-    weaponHint: RangedWeapon | null = null,
-    dt = 0,
   ): RangedEvent[] {
     const out: RangedEvent[] = [];
     const names = [bodyName, ...allSlotNames];
@@ -82,94 +66,50 @@ export class RangedTracker {
     const bowPullingNow = names.some((name) => this.sets.bowCharge.includes(name));
     const pullingNow = slingshotPullingNow || bowPullingNow;
     const shootingNow = names.some((name) => this.sets.shoot.includes(name));
-    const shootingStarted = shootingNow && !this.lastShooting;
-    this.lastShooting = shootingNow;
 
     const previousAmmo = this.lastAmmo;
-    const ammoWeapon = this.loadedWeapon ?? this.pendingShotWeapon;
-    const ammoDropped = (this.projectileLoaded || this.paidShotPending) && ammoWeapon !== null &&
+    const ammoDropped = this.projectileLoaded && this.loadedWeapon !== null &&
       ammo !== null && previousAmmo !== null &&
-      (ammoWeapon === "slingshot"
+      (this.loadedWeapon === "slingshot"
         ? ammo.slingshot !== null && previousAmmo.slingshot !== null && ammo.slingshot < previousAmmo.slingshot
         : ammo.bow !== null && previousAmmo.bow !== null && ammo.bow < previousAmmo.bow);
+
     if (ammo !== null) this.lastAmmo = { ...ammo };
 
-    // A direct ZR item use may go straight to the shot animation without a held-pull
-    // state. Charge that shot once; a session that already paid its initial segment
-    // never pays a second time when it fires.
-    if (!this.waitForPullReset && (shootingStarted || ammoDropped)) {
-      const hadPaidProjectile = this.projectileLoaded || this.paidShotPending;
-      const weapon = this.loadedWeapon ?? this.pendingShotWeapon ?? weaponHint;
+    // A shot ends the previous session without a second stamina charge. Re-arm pull
+    // detection so the next projectile is charged even when ZL remains held.
+    if (shootingNow || ammoDropped) {
       this.stopSession(out);
-      this.paidShotPending = false;
-      this.pendingShotWeapon = null;
-      if (weapon !== null) {
-        out.push({
-          type: "shot", weapon,
-          signal: shootingNow ? "animation" : "ammo",
-          chargeRequired: !hadPaidProjectile,
-        });
-      }
-      this.waitForPullReset = true;
-      this.lastPulling = pullingNow;
-      return out;
-    }
-
-    // Keep a loaded projectile through movement/dodging as long as the ranged charge
-    // animation (including its upper-body layer) remains present. If all pull states
-    // disappear for longer than the grace, treat it as a released aim and stop draining.
-    if (this.projectileLoaded) {
-      if (pullingNow) this.missingPullSeconds = 0;
-      else this.missingPullSeconds += Math.max(0, dt);
-      this.lastPulling = pullingNow;
-      if (this.missingPullSeconds >= PULL_ANIMATION_GRACE) {
-        const weapon = this.loadedWeapon;
-        this.stopSession(out);
-        if (weapon !== null) out.push({ type: "hold-release", weapon });
-        this.waitForPullReset = false;
-      }
-      return out;
-    }
-
-    if (this.waitForPullReset) {
-      if (!shootingNow && !pullingNow) this.waitForPullReset = false;
-      this.lastPulling = pullingNow;
+      this.lastPulling = false;
       return out;
     }
 
     const enteredPull = pullingNow && !this.lastPulling;
     this.lastPulling = pullingNow;
-    if (enteredPull) {
+
+    if (enteredPull && !this.projectileLoaded) {
       this.projectileLoaded = true;
       this.draining = true;
-      this.loadedWeapon = weaponHint ?? this.pendingShotWeapon ?? (slingshotPullingNow ? "slingshot" : "bow");
-      const chargeInitial = !this.paidShotPending;
-      this.paidShotPending = true;
-      this.pendingShotWeapon = this.loadedWeapon;
-      this.missingPullSeconds = 0;
-      out.push({ type: "hold-start", weapon: this.loadedWeapon, chargeInitial });
+      this.loadedWeapon = slingshotPullingNow ? "slingshot" : "bow";
+      out.push({ type: "hold-start" });
     }
+
     return out;
   }
 
+  // Called outside gameplay (title/menu/boost); clears edges, ammo baseline and active session.
   reset(): void {
     this.lastPulling = false;
-    this.lastShooting = false;
     this.projectileLoaded = false;
     this.draining = false;
     this.loadedWeapon = null;
     this.lastAmmo = null;
-    this.waitForPullReset = false;
-    this.missingPullSeconds = 0;
-    this.paidShotPending = false;
-    this.pendingShotWeapon = null;
   }
 }
 
-// BowCharge/BowShoot are shared animation names in the observed child-Link session.
-// Weapon identity is resolved from the equipped ranged item in main.ts.
+// The supported game build uses these names for Link's bow and slingshot pull animations.
 export const BOW_SETS: RangedSets = {
   slingshotCharge: ["SlingshotCharge", "SlingShotCharge"],
-  bowCharge: ["BowCharge", "BowChargeUpper"],
-  shoot: ["BowShoot", "BowShootEnd", "BowShootNext", "SlingshotShoot", "SlingShotShoot"],
+  bowCharge: ["BowCharge"],
+  shoot: ["BowShoot", "SlingshotShoot", "SlingShotShoot"],
 };

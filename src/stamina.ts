@@ -36,25 +36,6 @@ export const cfg: Config = {
   cost: { dodge: 2, attack: 2, jump: 2, block: 2, jumpAttack: 3, charge: 4, chargeHold: 1 },
 };
 
-export interface StaminaTraceEvent {
-  kind: "spend" | "regen" | "hold-start" | "hold-stop" | "exhausted" | "recovered";
-  reason: string;
-  amount: number;
-  current: number;
-  capacity: number;
-  clock: number;
-}
-type StaminaTraceListener = (event: StaminaTraceEvent) => void;
-let staminaTraceListener: StaminaTraceListener | null = null;
-export function setStaminaTraceListener(listener: StaminaTraceListener | null): void {
-  staminaTraceListener = listener;
-}
-function emitTrace(st: StaminaState, kind: StaminaTraceEvent["kind"], reason: string, amount = 0): void {
-  if (!staminaTraceListener) return;
-  try { staminaTraceListener({ kind, reason, amount, current: st.current, capacity: st.capacity, clock: st.clock }); }
-  catch (_e) { /* Diagnostics must never interfere with stamina gameplay. */ }
-}
-
 export interface StaminaState {
   current: number;       // current segments (fractional)
   boost: boolean;        // infinite stamina while the Agony Stone is equipped
@@ -70,7 +51,6 @@ export interface StaminaState {
   redness: number;             // 0 = yellow, 1 = red: smooth transition when emptying and filling
   holding: boolean;            // confirmed charge and button still held
   holdSource: "charge" | "external" | null;
-  holdReason: string | null;
   poe: number;                 // seconds left on the Poe timer (0 = off)
   holdWait: number;            // seconds left before the hold starts costing
   lastDodgeAt: number;         // clock time of the last charged dodge
@@ -92,7 +72,7 @@ export function newState(): StaminaState {
   return {
     current: SEGMENTS_BASE, capacity: SEGMENTS_BASE, boost: false, jumpPaid: 0, idle: 0,
     clock: 0, lastAction: null, lastChargeAt: -Infinity, chargeStart: null,
-    locked: false, blink: 0, redness: 0, holding: false, holdSource: null, holdReason: null, holdWait: 0, poe: 0, lastDodgeAt: -Infinity,
+    locked: false, blink: 0, redness: 0, holding: false, holdSource: null, holdWait: 0, poe: 0, lastDodgeAt: -Infinity,
   };
 }
 
@@ -118,56 +98,44 @@ export function setBoost(st: StaminaState, enabled: boolean): void {
   st.poe = 0;
   st.jumpPaid = 0;
   st.idle = 0;
-  if (st.holding) emitTrace(st, "hold-stop", st.holdReason ?? "boost", 0);
   st.holding = false;
   st.holdSource = null;
-  st.holdReason = null;
   st.holdWait = 0;
   st.chargeStart = null;
 }
 
-function spend(st: StaminaState, amount: number, reason = "action"): void {
+function spend(st: StaminaState, amount: number): void {
   if (st.boost || st.poe > 0) return;
   const previous = st.current;
   st.current = Math.max(0, st.current - amount);
   // Only restarts the delay when stamina was really lost. Holding an action while the bar
   // is already empty must not restart the recovery clock every frame.
-  if (st.current < previous) {
-    st.idle = 0;
-    emitTrace(st, "spend", reason, previous - st.current);
-  }
-  if (st.current <= 0 && !st.locked) {
-    st.locked = true;
-    emitTrace(st, "exhausted", reason, 0);
-  }
+  if (st.current < previous) st.idle = 0;
+  if (st.current <= 0) st.locked = true;   // emptied: locks until full
 }
 
 // Direct charge for actions identified by animation (bow, boomerang, Hookshot and Lift).
 // Keeps the same boost/Poe, exhaustion and regeneration rules as the internal charge.
-export function spendSegments(st: StaminaState, amount: number, reason = "script-action"): void {
+export function spendSegments(st: StaminaState, amount: number): void {
   if (!Number.isFinite(amount) || amount <= 0) return;
-  spend(st, amount, reason);
+  spend(st, amount);
 }
 
 
 // Starts a continuous drain using exactly the same tick as the sword charge.
 // initialCost is charged once; holdWait controls any delay before the per-second cost.
-export function startExternalHold(st: StaminaState, initialCost: number, holdWait = 0, reason = "external"): void {
+export function startExternalHold(st: StaminaState, initialCost: number, holdWait = 0): void {
   if (st.boost || st.poe > 0) return;
-  if (initialCost > 0) spend(st, initialCost, `${reason}:initial`);
+  if (initialCost > 0) spend(st, initialCost);
   st.holding = true;
   st.holdSource = "external";
-  st.holdReason = reason;
   st.holdWait = Math.max(0, holdWait);
-  emitTrace(st, "hold-start", reason, st.holdWait);
 }
 
 export function stopExternalHold(st: StaminaState): void {
   if (st.holdSource !== "external") return;
-  emitTrace(st, "hold-stop", st.holdReason ?? "external", 0);
   st.holding = false;
   st.holdSource = null;
-  st.holdReason = null;
   st.holdWait = 0;
 }
 
@@ -182,7 +150,6 @@ export function tick(st: StaminaState, dt: number): void {
     st.poe = 0;
     st.holding = false;
     st.holdSource = null;
-    st.holdReason = null;
     st.chargeStart = null;
     return;
   }
@@ -196,9 +163,7 @@ export function tick(st: StaminaState, dt: number): void {
     st.chargeStart = null;
     st.holding = true;
     st.holdSource = "charge";
-    st.holdReason = "sword-charge";
     st.holdWait = HOLD_DELAY;
-    emitTrace(st, "hold-start", "sword-charge", st.holdWait);
     charge(st, "charge");
   }
   if (st.holding) {
@@ -210,23 +175,15 @@ export function tick(st: StaminaState, dt: number): void {
       // the delay. Keep the sword's internal charge timing unchanged.
       holdDt = st.holdSource === "external" ? Math.max(0, dt - waitConsumed) : 0;
     }
-    if (holdDt > 0) {
-      const reason = st.holdSource === "external" ? `hold:${st.holdReason ?? "external"}` : "hold:sword-charge";
-      spend(st, (cfg.cost.chargeHold * holdDt) / HOLD_INTERVAL, reason);
-    }
+    if (holdDt > 0) spend(st, (cfg.cost.chargeHold * holdDt) / HOLD_INTERVAL);
   }
   // While any button/action keeps a hold active, regeneration does not start,
   // including during the initial delay of the bow/slingshot or the sword.
   if (!st.holding && st.idle >= cfg.regenDelay && st.current < st.capacity) {
     const perSecond = SEGMENTS_MAX / Math.max(0.1, cfg.regenSeconds);
-    const beforeRegen = st.current;
     st.current = Math.min(st.capacity, st.current + perSecond * dt);
-    if (st.current > beforeRegen) emitTrace(st, "regen", "regeneration", st.current - beforeRegen);
   }
-  if (st.locked && st.current >= st.capacity) {
-    st.locked = false;
-    emitTrace(st, "recovered", "bar-full", 0);
-  }
+  if (st.locked && st.current >= st.capacity) st.locked = false;   // full again: unlocks
 
 }
 
@@ -239,7 +196,7 @@ function charge(st: StaminaState, action: Action): boolean {
   if (repeat && st.clock - st.lastChargeAt < cfg.cooldown) {
     return false;
   }
-  spend(st, cfg.cost[action], `action:${action}`);
+  spend(st, cfg.cost[action]);
   st.lastAction = action;
   st.lastChargeAt = st.clock;
   if (action === "dodge") st.lastDodgeAt = st.clock;
@@ -270,8 +227,7 @@ export function setPerHitWeapon(value: boolean): void {
 export function onEnter(st: StaminaState, behaviour: string): void {
   if (st.boost) { st.current = st.capacity; return; }
   if (behaviour !== "Charge" && st.holdSource === "charge") {
-    emitTrace(st, "hold-stop", st.holdReason ?? "sword-charge", 0);
-    st.holding = false; st.holdSource = null; st.holdReason = null; st.holdWait = 0;
+    st.holding = false; st.holdSource = null; st.holdWait = 0;
   }   // ends only the sword charge; external charges have their own cycle
   if (st.locked && st.poe <= 0 && ACTIONS.has(behaviour)) {
     return;

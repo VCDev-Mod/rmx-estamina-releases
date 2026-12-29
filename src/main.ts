@@ -2,7 +2,7 @@
 // Without it, the mod does not fail to load: it uses the fixed position from before.
 import * as ui from "longshot/ui";
 import type { Draw } from "longshot/ui";
-const { h, mount, Box, Canvas, createCanvas, useFrame, useGame, Hud, Text } = ui;
+const { h, mount, Box, Canvas, createCanvas, useFrame, useGame } = ui;
 type Pt = { x: number; y: number };
 const dpadIconAnchor: ((element: string) => Pt | null) | undefined =
   typeof (ui as { dpadIconAnchor?: unknown }).dpadIconAnchor === "function"
@@ -23,13 +23,12 @@ import { list, info, animation, animSlots, removed as actorRemoved, died as acto
 import { profile } from "longshot/storage";
 import { load, play } from "longshot/audio";
 import { pad, press } from "longshot/input";
-import log from "longshot/log";
 import items from "longshot/items";
 import { every } from "longshot/time";
 import { rewards, remove } from "longshot/rules";
 import settings, { changed } from "longshot/settings";
-import { newState, onEnter, dodgeAgain, setSkulltulas, setBoost, tick, cfg, pulse, startPoe, POE_SECONDS, SEGMENTS_MAX, type StaminaState, type StaminaTraceEvent, setStaminaTraceListener, spendSegments, startExternalHold, stopExternalHold, HOLD_DELAY, setPerHitWeapon } from "./stamina";
-import { RangedTracker, BOW_SETS, type RangedEvent, type RangedAmmoSnapshot, type RangedWeapon } from "./ranged";
+import { newState, onEnter, dodgeAgain, setSkulltulas, setBoost, tick, cfg, pulse, startPoe, POE_SECONDS, SEGMENTS_MAX, type StaminaState, spendSegments, startExternalHold, stopExternalHold, HOLD_DELAY, setPerHitWeapon } from "./stamina";
+import { RangedTracker, BOW_SETS, type RangedEvent, type RangedAmmoSnapshot } from "./ranged";
 
 // 16-segment bar with the width of the large magic meter (384 units: 24 per segment).
 const SEG_W = 24;
@@ -118,193 +117,46 @@ let lastKey = "";
 let lastBehaviour: string | null = null;
 let prevBodyName = "";
 let prevVoiceName = "";
-// Bow and slingshot: animation-driven ranged lifecycle. One tracker only.
+// Bow and slingshot: aiming tied to Link's body state (see src/ranged.ts). One tracker only.
 const rangedBow = new RangedTracker(BOW_SETS);
-let rangedAmmoPollRemaining = 0;
 let rangedCancelRequested = false;
 let rangedCancelButtonWasPressed = false;
-let diagnosticLastRangedAnimationSignature = "";
 
-// Diagnostic polling is opt-in by setting, enabled by default in this test build.
-let diagnosticsEnabled = true;
-let diagnosticItemReadCount = 0;
-const diagnosticInventory: Record<string, number | null> = {};
-const DIAGNOSTIC_INVENTORY_ITEMS = [
-  ["slingshot", "Weapon_Range_SlingShot"], ["bow", "Weapon_Range_Bow"], ["bowItem", "Item_Range_Bow"],
-  ["seeds", "Item_DekuSeed"], ["arrowNormal", "Item_Arrow_Normal"], ["arrowFire", "Item_Arrow_Fire"],
-  ["arrowIce", "Item_Arrow_Ice"], ["arrowLight", "Item_Arrow_Light"], ["hookshot", "Item_Hookshot"],
-  ["longshot", "Item_Longshot"], ["boomerang", "Item_Boomerang"],
-] as const;
-function readHeldItem(itemId: string): number | null {
-  diagnosticItemReadCount += 1;
+// Keep bow and slingshot ammunition separate so unrelated inventory changes cannot
+// terminate the wrong ranged hold. A null value means the API did not expose that pool.
+function safeRangedAmmoCount(readCount: () => unknown): number | null {
   try {
-    const count = items.held(itemId as never);
+    const count = readCount();
     return typeof count === "number" && Number.isFinite(count) ? count : null;
-  } catch (_e) { return null; }
-}
-function refreshDiagnosticInventory(): void {
-  if (!diagnosticsEnabled) return;
-  for (const [key, itemId] of DIAGNOSTIC_INVENTORY_ITEMS) diagnosticInventory[key] = readHeldItem(itemId);
-}
-function readRangedAmmo(weapon: RangedWeapon): RangedAmmoSnapshot {
-  if (weapon === "slingshot") {
-    const seeds = readHeldItem("Item_DekuSeed");
-    diagnosticInventory.seeds = seeds;
-    return { slingshot: seeds, bow: null };
+  } catch (_e) {
+    return null;
   }
-  const normal = readHeldItem("Item_Arrow_Normal"), fire = readHeldItem("Item_Arrow_Fire");
-  const ice = readHeldItem("Item_Arrow_Ice"), light = readHeldItem("Item_Arrow_Light");
-  diagnosticInventory.arrowNormal = normal; diagnosticInventory.arrowFire = fire;
-  diagnosticInventory.arrowIce = ice; diagnosticInventory.arrowLight = light;
-  const counts = [normal, fire, ice, light].filter((v): v is number => v !== null);
-  return { slingshot: null, bow: counts.length ? counts.reduce((sum, v) => sum + v, 0) : null };
-}
-function rangedWeaponFromAnimations(names: readonly string[]): RangedWeapon | null {
-  if (names.some((name) => /slingshot|slingShot/i.test(name))) return "slingshot";
-  const rangedAnimation = names.some((name) => BOW_SETS.bowCharge.includes(name) || BOW_SETS.shoot.includes(name));
-  if (!rangedAnimation) return null;
-  if (diagnosticInventory.slingshot === undefined) diagnosticInventory.slingshot = readHeldItem("Weapon_Range_SlingShot");
-  if (diagnosticInventory.bow === undefined) diagnosticInventory.bow = readHeldItem("Weapon_Range_Bow");
-  const sling = diagnosticInventory.slingshot;
-  const bow = diagnosticInventory.bow;
-  if (typeof sling === "number" && sling > 0 && !(typeof bow === "number" && bow > 0)) return "slingshot";
-  if (typeof bow === "number" && bow > 0 && !(typeof sling === "number" && sling > 0)) return "bow";
-  return "bow";
 }
 
-type DiagnosticEventLine = { clock: number; text: string };
-const diagnosticEvents: DiagnosticEventLine[] = [];
-const pendingContinuousSpend: Record<string, number> = {};
-let pendingRegen = 0, diagnosticLastRanged = "—";
-let diagnosticLastGait: string | null = null;
-let diagnosticMode = "?", diagnosticMap = "?", diagnosticAge = "?";
-let diagnosticBehaviour = "?", diagnosticBody = "?", diagnosticVoice = "?", diagnosticLife = "?", diagnosticPosition = "?";
-let diagnosticSpeed: { horizontal: number; vertical: number; total: number } | null = null;
-let diagnosticInventoryPollRemaining = 0, diagnosticUiPollRemaining = 0, diagnosticTraceFlushRemaining = 0;
-let diagnosticReadWindowSeconds = 0, diagnosticReadsPerSecond = 0, diagnosticHud: ReturnType<typeof mount> | null = null;
-let diagnosticWasEnabled: boolean | null = null;
-let diagnosticUiUnavailableLogged = false;
-let previousDiagnosticPosition: { x: number; y: number; z: number } | null = null;
-function addDiagnosticEvent(clock: number, text: string): void {
-  if (!diagnosticsEnabled) return;
-  diagnosticEvents.push({ clock, text });
-  if (diagnosticEvents.length > 10) diagnosticEvents.shift();
-  try { log.info(`[RMX-DIAG] t=${clock.toFixed(2)} ${text}`); } catch (_e) {}
-}
-function diagnosticReason(reason: string): string {
-  const labels: Record<string,string> = {
-    "ranged:slingshot:initial":"Estilingue: puxada inicial","ranged:bow:initial":"Arco: puxada inicial",
-    "action:dodge":"Desvio","action:attack":"Ataque","action:jump":"Pulo","action:block":"Defesa",
-    "action:jumpAttack":"Ataque pulando","action:charge":"Carga de espada","spin-attack":"Ataque giratório sem carga",
-    "climb":"Escalada","climb-jump":"Pulo na parede","hylian-shield-block":"Bloqueio com escudo Hylian",
-    "sprint":"Corrida","boomerang":"Bumerangue","hookshot":"Hookshot","lift-throw":"Arremesso de objeto",
-    "hammer-horizontal":"Martelo horizontal","hammer-vertical":"Martelo vertical","deku-stick-hit":"Golpe com Deku Stick",
-    "hold:ranged:slingshot":"Estilingue: custo contínuo","hold:ranged:bow":"Arco: custo contínuo",
-    "hold:sword-charge":"Espada: custo contínuo","regeneration":"Regeneração"
+function readRangedAmmo(): RangedAmmoSnapshot {
+  const arrowCounts = [
+    safeRangedAmmoCount(() => items.held("Item_Arrow_Normal")),
+    safeRangedAmmoCount(() => items.held("Item_Arrow_Fire")),
+    safeRangedAmmoCount(() => items.held("Item_Arrow_Ice")),
+    safeRangedAmmoCount(() => items.held("Item_Arrow_Light")),
+  ].filter((count): count is number => count !== null);
+  return {
+    slingshot: safeRangedAmmoCount(() => items.held("Item_DekuSeed")),
+    bow: arrowCounts.length > 0 ? arrowCounts.reduce((total, count) => total + count, 0) : null,
   };
-  return labels[reason] ?? reason;
 }
-function onStaminaTrace(event: StaminaTraceEvent): void {
-  if (!diagnosticsEnabled) return;
-  if (event.kind === "spend" && (event.reason.startsWith("hold:") || event.reason === "sprint" || event.reason === "climb")) {
-    pendingContinuousSpend[event.reason] = (pendingContinuousSpend[event.reason] ?? 0) + event.amount;
-    return;
-  }
-  if (event.kind === "regen") { pendingRegen += event.amount; return; }
-  if (event.kind === "spend") addDiagnosticEvent(event.clock, `-${event.amount.toFixed(2)} segmento(s): ${diagnosticReason(event.reason)} (barra ${event.current.toFixed(2)}/${event.capacity.toFixed(2)})`);
-  else if (event.kind === "hold-start") addDiagnosticEvent(event.clock, `Início de custo contínuo: ${diagnosticReason(event.reason)}; atraso ${event.amount.toFixed(2)} s`);
-  else if (event.kind === "hold-stop") addDiagnosticEvent(event.clock, `Fim do custo contínuo: ${diagnosticReason(event.reason)}`);
-  else if (event.kind === "exhausted") addDiagnosticEvent(event.clock, "BARRA EXAUSTA: ações bloqueadas até recuperar totalmente");
-  else if (event.kind === "recovered") addDiagnosticEvent(event.clock, "RECUPERADA: barra cheia, bloqueio removido");
-}
-setStaminaTraceListener(onStaminaTrace);
-function flushDiagnosticAggregates(): void {
-  if (!diagnosticsEnabled) { pendingRegen = 0; for (const k of Object.keys(pendingContinuousSpend)) delete pendingContinuousSpend[k]; return; }
-  for (const k of Object.keys(pendingContinuousSpend)) {
-    const amount = pendingContinuousSpend[k];
-    if (amount > 0.005) addDiagnosticEvent(st.clock, `-${amount.toFixed(2)} segmento(s) em 1 s: ${diagnosticReason(k)}`);
-    delete pendingContinuousSpend[k];
-  }
-  if (pendingRegen > 0.005) addDiagnosticEvent(st.clock, `+${pendingRegen.toFixed(2)} segmento(s) em 1 s: regeneração`);
-  pendingRegen = 0;
-}
+
+// Applies the costs decided by the aim tracker.
 function applyRangedEvent(st: StaminaState, ev: RangedEvent): void {
   switch (ev.type) {
     case "hold-start":
-      diagnosticLastRanged = `Puxando ${ev.weapon === "bow" ? "arco" : "estilingue"}`;
-      startExternalHold(st, ev.chargeInitial ? 1 : 0, 0.6, `ranged:${ev.weapon}`);
+      // Charge one segment immediately; continuous drain starts after 0.6 s of pulling.
+      startExternalHold(st, 1, 0.6);
       return;
-    case "drain-stop": stopExternalHold(st); return;
-    case "shot":
-      if (ev.chargeRequired) spendSegments(st, 1, `ranged:${ev.weapon}:initial`);
-      diagnosticLastRanged = `Disparo ${ev.weapon === "bow" ? "arco" : "estilingue"} (${ev.signal}${ev.chargeRequired ? "; custo inicial" : "; puxada já cobrada"})`;
-      addDiagnosticEvent(st.clock, diagnosticLastRanged); return;
-    case "hold-release":
-      diagnosticLastRanged = `Puxada encerrada pela animação (${ev.weapon === "bow" ? "arco" : "estilingue"})`;
-      addDiagnosticEvent(st.clock, diagnosticLastRanged); return;
-    case "stow":
-      diagnosticLastRanged = `Projétil guardado (${ev.weapon === "bow" ? "arco" : "estilingue"})`;
-      addDiagnosticEvent(st.clock, diagnosticLastRanged); return;
+    case "drain-stop":
+      stopExternalHold(st);
+      return;
   }
-}
-function sampleDiagnosticSpeed(position: unknown, dt: number): void {
-  const p = position as {x?:unknown;y?:unknown;z?:unknown}|null;
-  if (!p || typeof p.x!=="number" || typeof p.y!=="number" || typeof p.z!=="number" ||
-      !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) {
-    previousDiagnosticPosition=null; diagnosticSpeed=null; diagnosticPosition="indisponível"; return;
-  }
-  diagnosticPosition=`${p.x.toFixed(2)}, ${p.y.toFixed(2)}, ${p.z.toFixed(2)}`;
-  if (previousDiagnosticPosition && dt>0 && dt<=0.25) {
-    const dx=p.x-previousDiagnosticPosition.x,dy=p.y-previousDiagnosticPosition.y,dz=p.z-previousDiagnosticPosition.z;
-    const horizontal=Math.hypot(dx,dz)/dt,vertical=dy/dt,total=Math.hypot(dx,dy,dz)/dt;
-    if (Number.isFinite(total) && total<=40) {
-      const a=Math.min(1,dt/0.25);
-      diagnosticSpeed=diagnosticSpeed?{
-        horizontal:diagnosticSpeed.horizontal+(horizontal-diagnosticSpeed.horizontal)*a,
-        vertical:diagnosticSpeed.vertical+(vertical-diagnosticSpeed.vertical)*a,
-        total:diagnosticSpeed.total+(total-diagnosticSpeed.total)*a
-      }:{horizontal,vertical,total};
-    } else diagnosticSpeed=null;
-  } else diagnosticSpeed=null;
-  previousDiagnosticPosition={x:p.x,y:p.y,z:p.z};
-}
-function itemCount(key:string):string {const n=diagnosticInventory[key];return typeof n==="number"?String(n):"?";}
-function diagnosticBarStatus(): string {
-  if(st.boost)return "BOOST DE EQUIPAMENTO (sem custo)";
-  if(st.poe>0)return `POE BOOST (${st.poe.toFixed(1)} s)`;
-  if(st.locked)return "EXAUSTA / BLOQUEADA ATÉ ENCHER";
-  if(st.holding && st.holdWait>0)return `CUSTO INICIAL / ESPERA ${st.holdWait.toFixed(2)} s`;
-  if(st.holding)return `CUSTO CONTÍNUO (${diagnosticReason(`hold:${st.holdReason??"external"}`)})`;
-  if(st.current<st.capacity && st.idle<cfg.regenDelay)return `AGUARDANDO REGENERAÇÃO (${Math.max(0,cfg.regenDelay-st.idle).toFixed(2)} s)`;
-  if(st.current<st.capacity)return "REGENERANDO";
-  return "CHEIA / OCIOSA";
-}
-function DiagnosticPanel(): unknown {
-  if(!diagnosticsEnabled)return null;
-  if (typeof Hud !== "function" || typeof Text !== "function") {
-    if (!diagnosticUiUnavailableLogged) {
-      diagnosticUiUnavailableLogged = true;
-      try { log.info("[RMX-DIAG] HUD de diagnóstico indisponível: Hud/Text ausentes"); } catch (_e) {}
-    }
-    return null;
-  }
-  const sp=diagnosticSpeed?`${diagnosticSpeed.horizontal.toFixed(2)} m/s H | ${diagnosticSpeed.vertical.toFixed(2)} V | ${diagnosticSpeed.total.toFixed(2)} 3D`:"indisponível";
-  const ev=diagnosticEvents.slice(-6).reverse();
-  return h(Hud,{region:"top-right",margin:24},
-      h(Text,{size:"large",color:"accent",outline:true},"RMX-STAMINA • DIAGNÓSTICO DE TESTE"),
-      h(Text,{size:"small",outline:true},`Link: ${diagnosticMode} | idade ${diagnosticAge} | mapa ${diagnosticMap}`),
-      h(Text,{size:"small",outline:true},`Estado: ${diagnosticBehaviour} / ${diagnosticBody} / ${diagnosticVoice}`),
-      h(Text,{size:"small",outline:true},`Vida: ${diagnosticLife} | Pos: ${diagnosticPosition}`),
-      h(Text,{size:"small",outline:true},`Velocidade estimada: ${sp}`),
-      h(Text,{size:"small",outline:true},`ESTAMINA: ${st.current.toFixed(2)} / ${st.capacity.toFixed(2)} | ${diagnosticBarStatus()}`),
-      h(Text,{size:"small",outline:true},`Hold: ${st.holding?"SIM":"NÃO"} | origem: ${st.holdSource??"—"} | delay: ${st.holdWait.toFixed(2)}s | ranged: ${diagnosticLastRanged}`),
-      h(Text,{size:"small",outline:true},`Armas: estilingue ${itemCount("slingshot")} | arco ${itemCount("bow")} (item ${itemCount("bowItem")})`),
-      h(Text,{size:"small",outline:true},`Munição: sementes ${itemCount("seeds")} | flechas N/F/G/L ${itemCount("arrowNormal")}/${itemCount("arrowFire")}/${itemCount("arrowIce")}/${itemCount("arrowLight")}`),
-      h(Text,{size:"small",outline:true},`Outros: Hookshot ${itemCount("hookshot")} | Longshot ${itemCount("longshot")} | Bumerangue ${itemCount("boomerang")} | Bombas ${itemCount("bomb")} | Bombchus ${itemCount("bombchu")}`),
-      h(Text,{size:"small",outline:true},`Consultas items.held: ~${diagnosticReadsPerSecond.toFixed(1)}/s | inventário 3s; munição ativa 0,5s`),
-      h(Text,{size:"small",color:"accent"},"Últimos eventos de estamina:"),
-      ...ev.map(e=>h(Text,{size:"small",outline:true},`t=${e.clock.toFixed(1)} ${e.text}`))
-  );
 }
 // Inventory item held in hand (bomb or Bombchu). Starts when the counter drops;
 // ends when it is put away (WeaponEquipOff + counter), thrown/placed, damage taken, or the bomb explodes.
@@ -325,7 +177,7 @@ function beginItemHold(st: StaminaState, item: HeldInventoryItem): void {
   if (item === "bomb") {
     heldBombActorKey = null;
   }
-  startExternalHold(st, 0, HOLD_DELAY, `item:${item}`)
+  startExternalHold(st, 0, HOLD_DELAY);
 }
 function endItemHold(st: StaminaState, item: HeldInventoryItem): void {
   if (!heldItemActive || heldItemKind !== item) return;
@@ -372,26 +224,26 @@ let sprintCostEnabled = false;
 let sprintCostPerSecond = 1;
 let hylianGuardCost = 1;
 let attackNoChargeCost = 3;
-// Sprint uses Longshot's real gait state; controller buttons are never read.
-// A recent roll delays the roll-to-sprint cost by 0.5 s; direct Longshot Sprint is immediate.
-const SPRINT_GRACE = 1.0;
-const SPRINT_KEEP = 4.7;
-const SPRINT_ROLL_WINDOW = 2.5;
-const SPRINT_ROLL_DELAY = 0.5;
-const SPRINT_ENEMY_POLL = 0.15;
-let sprintEnemyRange = 8;
-let rollStartedAt = -Infinity;
-let sprintChargeAt = -Infinity;
-let enemyNear = false;
-let enemyPollRemaining = 0;
-let sprintFastAt = -Infinity;
-let sprintCharging = false;
-let sprintActive = false;
+// Horizontal speed (m/s) above which Link walking counts as sprint.
+const SPRINT_SPEED = 4.9;
 // A Charge behaviour seen up to this time before the hit counts as a charge.
 const CHARGE_RECENT = 1.0;
 let lastChargeBehaviourAt = -Infinity;
-// Climbing and automatic wall release.
+// Sprint, climbing and automatic wall release.
+const SPRINT_ROLL_WINDOW = 2.5;   // seconds after rolling in which fast walking becomes sprint
+const SPRINT_STOP = 1.5;          // below this Link has stopped: sprint ends immediately
+const SPRINT_GRACE = 1.0;         // s without sprint speed before the session ends (obstacles)
+let sprintFastAt = -Infinity;
+// Sprint only costs stamina with an enemy (Enemy_*) within sprintEnemyRange metres of Link.
+const SPRINT_ENEMY_POLL = 0.15;   // s between actor lookups
+let sprintEnemyRange = 8;
+let enemyNear = false;
+let enemyPollRemaining = 0;
+let sprintCharging = false;       // sprint active AND enemy nearby: charges and blinks
+const SPRINT_KEEP = 4.7;          // speed that keeps the session alive: normal walking on the stick reaches ~4.5 m/s
 const CLIMB_MOVE_MIN = 0.05;      // m/s: standing still on the wall costs nothing
+let rollStartedAt = -Infinity;
+let sprintActive = false;
 let wallLockedNow = false;        // on the wall with the bar empty: releases with B and locks the analog stick
 let wallReleaseSent = false;
 const WALL_RELEASE_DELAY = 2.0;   // s on the wall with the bar empty before releasing automatically
@@ -460,7 +312,6 @@ function linkSpeed(ps: PlayerSnapshot): { horiz: number; total: number } | null 
 
 function loadConfig(): void {
   agonyBoostEnabled = flag("agony_boost_enabled");
-  diagnosticsEnabled = flag("diagnostics_enabled");
   cfg.regenDelay = num("regen_delay", cfg.regenDelay);
   cfg.regenSeconds = num("regen_seconds", cfg.regenSeconds);
   cfg.cooldown = num("cooldown", cfg.cooldown);
@@ -540,7 +391,7 @@ function disableRewardSwap(): void {
 
 every(0.5, () => {
   try {
-    const held = readHeldItem("Item_AgonyStone") ?? 0;
+    const held = items.held("Item_AgonyStone") ?? 0;
     const hasAgonyStone = held > 0;
     const nextState = hasAgonyStone ? "with_agony" : "without_agony";
     const swapActive = rewardSwapTwenty !== null && rewardSwapHundred !== null;
@@ -843,18 +694,6 @@ function Stamina() {
   useFrame((frame) => {
     try {
       const ps = playerState();
-      const playerGait = (ps as (PlayerSnapshot & { gait?: string | null }) | null)?.gait ?? null;
-      if (diagnosticsEnabled && playerGait !== diagnosticLastGait) {
-        diagnosticLastGait = playerGait;
-        addDiagnosticEvent(st.clock, `Marcha do Link: ${playerGait ?? "indisponível"}`);
-      }
-      sampleDiagnosticSpeed(ps?.position, frame.dt);
-      diagnosticReadWindowSeconds += frame.dt;
-      if (diagnosticReadWindowSeconds >= 5) {
-        diagnosticReadsPerSecond = diagnosticItemReadCount / diagnosticReadWindowSeconds;
-        diagnosticReadWindowSeconds = 0;
-        diagnosticItemReadCount = 0;
-      }
       agonyPollRemaining -= frame.dt;
       if (agonyPollRemaining <= 0) {
         agonyPollRemaining = AGONY_POLL_SECONDS;
@@ -866,17 +705,8 @@ function Stamina() {
           setBoost(st, false); // lookup failure: normal behaviour, never grants boost by mistake
         }
       }
-      const gameSnapshot = gameState() as unknown as { mode?: unknown; map?: unknown; age?: unknown };
-      const mode = gameSnapshot.mode;
+      const mode = gameState().mode;
       inPlay = mode === "play";
-      diagnosticMode = String(gameSnapshot.mode ?? "?");
-      diagnosticMap = String(gameSnapshot.map ?? "?");
-      diagnosticAge = String(gameSnapshot.age ?? "?");
-      diagnosticInventoryPollRemaining -= frame.dt;
-      if (diagnosticsEnabled && inPlay && diagnosticInventoryPollRemaining <= 0) {
-        refreshDiagnosticInventory();
-        diagnosticInventoryPollRemaining = 3.0;
-      }
       playerPollRemaining -= frame.dt;
       if (playerPollRemaining <= 0) {
         playerPollRemaining = PLAYER_POLL_SECONDS;
@@ -937,12 +767,6 @@ function Stamina() {
       // Costs for actions identified by Link's animations.
       const entered = bodyName !== prevBodyName;
       const voiceName = slots.find((slot) => slot.slot === animSlots.voice)?.name ?? "";
-      diagnosticBehaviour = String(behaviour ?? "—");
-      diagnosticBody = bodyName || "—";
-      diagnosticVoice = voiceName || "—";
-      diagnosticLife = typeof ps?.life === "number"
-        ? `${ps.life.toFixed(2)} / ${typeof ps?.maxLife === "number" ? ps.maxLife.toFixed(2) : "?"}`
-        : "indisponível";
       // WeaponEquipOff lasts a few frames; remembers the evidence before the inventory polls.
       if (bodyName === "WeaponEquipOff" || slots.some((slot) => slot.name === "WeaponEquipOff" || slot.name === "WeaponEquipOffUpper")) {
         lastWeaponEquipOffAt = st.clock;
@@ -950,10 +774,9 @@ function Stamina() {
       // Bomb and Bombchu inventory: a drop starts the hold; a return with WeaponEquipOff ends it.
       inventoryPollRemaining -= frame.dt;
       if (inventoryPollRemaining <= 0) {
-        inventoryPollRemaining = 0.3;
+        inventoryPollRemaining = 0.15;
         try {
-          const chu = readHeldItem("Item_Bombchu");
-          diagnosticInventory.bombchu = chu;
+          const chu = items.held("Item_Bombchu");
           if (typeof chu === "number" && chu !== bombchuInventoryCount) {
             const previousChu = bombchuInventoryCount;
             bombchuInventoryCount = chu;
@@ -966,8 +789,7 @@ function Stamina() {
           // A temporary failure will be retried on the next poll.
         }
         try {
-          const count = readHeldItem("Item_Bomb");
-          diagnosticInventory.bomb = count;
+          const count = items.held("Item_Bomb");
           if (typeof count === "number" && count !== bombInventoryCount) {
             const previous = bombInventoryCount;
             bombInventoryCount = count;
@@ -996,38 +818,25 @@ function Stamina() {
         // Pull charges 1 segment and starts continuous drain. Walking/dodges preserve the loaded
         // session; the shot animation (in any slot) ends it without a second segment charge.
         const rangedAnimationNames = slots.map((slot) => slot.name ?? "");
-        const rangedNames = [bodyName, ...rangedAnimationNames];
-        const rangedWeaponHint = rangedWeaponFromAnimations(rangedNames);
-        const shootingNow = rangedNames.some((name) => BOW_SETS.shoot.includes(name));
-        const rangedAnimationSignature = rangedNames.filter((name) => /bow|sling|shot|arrow|projectile/i.test(name)).join("/");
-        if (diagnosticsEnabled && rangedAnimationSignature !== diagnosticLastRangedAnimationSignature) {
-          diagnosticLastRangedAnimationSignature = rangedAnimationSignature;
-          addDiagnosticEvent(st.clock, `Animações ranged: ${rangedAnimationSignature || "nenhuma"}`);
+        // Ammo consumption catches shots whose animation is masked by walking/dodging.
+        // Sample each frame so the continuous hold ends on the first observed inventory change.
+        for (const ev of rangedBow.update(bodyName, rangedAnimationNames, readRangedAmmo())) {
+          applyRangedEvent(st, ev);
         }
-        rangedAmmoPollRemaining = Math.max(0, rangedAmmoPollRemaining - frame.dt);
-        const watchedWeapon = rangedBow.getLoadedWeapon() ?? rangedWeaponHint;
-        let ammoSnapshot: RangedAmmoSnapshot | null = null;
-        if (watchedWeapon !== null &&
-            (!rangedBow.hasLoadedProjectile() || rangedAmmoPollRemaining <= 0)) {
-          ammoSnapshot = readRangedAmmo(watchedWeapon);
-          rangedAmmoPollRemaining = 0.5;
-        }
-        for (const ev of rangedBow.update(bodyName, rangedAnimationNames, ammoSnapshot, rangedWeaponHint, frame.dt)) applyRangedEvent(st, ev);
-        if (!rangedBow.hasLoadedProjectile()) rangedAmmoPollRemaining = 0;
 
         // Spin attack (ChargeAttack / ChargeAttackReverse) with no charge seen before: charges 3.
         // With a charge seen, the charge rule applies (4 + 1/s) and the hit does not charge again.
         if (behaviour === "Charge") lastChargeBehaviourAt = st.clock;
         if (entered && (bodyName === "ChargeAttack" || bodyName === "ChargeAttackReverse")) {
           const charged = behaviour === "Charge" || st.clock - lastChargeBehaviourAt <= CHARGE_RECENT;
-          if (!charged) spendSegments(st, attackNoChargeCost, "spin-attack");
+          if (!charged) spendSegments(st, attackNoChargeCost);
         }
 
         // Climbing: 1 segment per second ONLY while Link moves on the wall (ClimbMove).
         // Standing still on the wall costs nothing; a wall jump costs the same as a normal jump.
         const sp = linkSpeed(ps);
         if (behaviour === "Climb" && bodyName === "ClimbMove" && (sp?.total ?? 0) > CLIMB_MOVE_MIN) {
-          spendSegments(st, climbCostPerSecond * frame.dt, "climb");
+          spendSegments(st, climbCostPerSecond * frame.dt);
         }
         // Wall jump: same cost as a normal jump. Detected by entry into the body OR by the jump voice,
         // because consecutive jumps may not change the body. The 0.25 s interval merges the body entry
@@ -1035,7 +844,7 @@ function Stamina() {
         const climbJumpStart = (entered && bodyName === "ClimbJump") || (voiceName === "VoiceClimbJump" && voiceName !== prevVoiceName);
         if (climbJumpStart && st.clock - lastClimbJumpAt > 0.25) {
           lastClimbJumpAt = st.clock;
-          spendSegments(st, cfg.cost.jump, "climb-jump");
+          spendSegments(st, cfg.cost.jump);
         }
         // No stamina on the wall: releases automatically (B). Meanwhile the analog stick is locked.
         wallLockedNow = st.locked && behaviour === "Climb" && bodyName.startsWith("Climb");
@@ -1047,117 +856,80 @@ function Stamina() {
         if (!wallLockedNow) wallReleaseSent = false;
 
         // Hylian Shield: each detected block (CrouchGuardFailHit body) charges 1.
-        if (entered && bodyName === "CrouchGuardFailHit") spendSegments(st, hylianGuardCost, "hylian-shield-block");
+        if (entered && bodyName === "CrouchGuardFailHit") spendSegments(st, hylianGuardCost);
 
-        // Sprint (F1 toggle): the gait identifies the real dash, not a controller button.
-        // A roll seen shortly before sprint adds a 0.5 s delay; direct Longshot Sprint (L3) is immediate.
-        if (entered && bodyName === "Rolling") {
-          rollStartedAt = st.clock;
-          sprintActive = false;
-          sprintChargeAt = -Infinity;
-          if (diagnosticsEnabled) addDiagnosticEvent(st.clock, "Rolamento detectado: aguardando possível sprint por 0,5 s");
-        }
+        // Sprint (F1 toggle): only after rolling and walking fast (roll button held).
+        // Aiming never counts. The session continues while the speed stays high.
+        if (entered && bodyName === "Rolling") rollStartedAt = st.clock;
         const aiming = (behaviour ?? "").startsWith("LockOn") || rangedBow.isDraining();
+        // Jumping, stepping up and falling during sprint do not end the session.
         const airborne = behaviour === "Jump" || behaviour === "Land" || behaviour === "Fall" || bodyName === "Jump" || bodyName === "Land" || bodyName === "Fall";
+        const onFoot = behaviour === "Walk" && bodyName === "Move";
+        const walking = !aiming && sp !== null && (onFoot || (sprintActive && airborne));
         const horiz = sp?.horiz ?? 0;
-        const sprintGaitNow = playerGait === "sprint";
-        const sprintAirborneGrace = sprintActive && airborne && horiz >= SPRINT_KEEP && st.clock - sprintFastAt <= SPRINT_GRACE;
-
-        if (!sprintCostEnabled || aiming) {
+        // Session: starts with rolling + fast walking and continues while the speed stays high.
+        // Short speed drops (obstacles) only end the session after SPRINT_GRACE.
+        if (!sprintCostEnabled || !walking || horiz < SPRINT_STOP) {
           sprintActive = false;
-          sprintChargeAt = -Infinity;
-          enemyNear = false;
-          enemyPollRemaining = 0;
-        } else if (sprintGaitNow) {
-          if (!sprintActive) {
-            const sinceRoll = st.clock - rollStartedAt;
-            const startedAfterRoll = sinceRoll >= 0 && sinceRoll <= SPRINT_ROLL_WINDOW;
-            sprintChargeAt = startedAfterRoll ? rollStartedAt + SPRINT_ROLL_DELAY : st.clock;
-            rollStartedAt = -Infinity; // consume this roll so a later direct sprint is not delayed
-            if (diagnosticsEnabled) {
-              addDiagnosticEvent(
-                st.clock,
-                startedAfterRoll
-                  ? "Sprint iniciado após rolamento: cobrança liberada 0,5 s após o roll"
-                  : "Sprint iniciado diretamente: cobrança sem atraso"
-              );
-            }
-          }
+        } else if (horiz >= SPRINT_SPEED && (sprintActive || st.clock - rollStartedAt <= SPRINT_ROLL_WINDOW)) {
           sprintActive = true;
           sprintFastAt = st.clock;
-        } else if (sprintAirborneGrace) {
-          // Preserve the last actual sprint timestamp; do not renew the airborne grace.
-        } else if (sprintActive && st.clock - sprintFastAt > SPRINT_GRACE) {
-          sprintActive = false;
-          sprintChargeAt = -Infinity;
+        } else if (sprintActive && horiz >= SPRINT_KEEP) {
+          sprintFastAt = st.clock;
         }
-
-        const sprintingNow = sprintCostEnabled && !aiming && (sprintGaitNow || sprintAirborneGrace);
-        // The restored enemy gate is polled only during a real sprint session and after its roll delay.
-        if (!sprintingNow || st.clock < sprintChargeAt) {
+        if (sprintActive && st.clock - sprintFastAt > SPRINT_GRACE) sprintActive = false;
+        // Charges only with an enemy nearby (checked every 0.15 s, only while sprint is active).
+        if (!sprintActive) {
           enemyNear = false;
           enemyPollRemaining = 0;
         } else {
           enemyPollRemaining -= frame.dt;
           if (enemyPollRemaining <= 0) {
             enemyPollRemaining = SPRINT_ENEMY_POLL;
-            const wasEnemyNear = enemyNear;
             enemyNear = false;
             try {
               const pos = ps?.position;
-              if (pos) {
-                enemyNear = list({
-                  typePrefix: "Enemy_",
-                  near: { position: pos, within: sprintEnemyRange },
-                  limit: 1,
-                }).length > 0;
-              }
+              if (pos) enemyNear = list({ typePrefix: "Enemy_", near: { position: pos, within: sprintEnemyRange }, limit: 1 }).length > 0;
             } catch (_e) {
               enemyNear = false;
             }
-            if (diagnosticsEnabled && enemyNear !== wasEnemyNear) {
-              addDiagnosticEvent(
-                st.clock,
-                enemyNear
-                  ? "Sprint: inimigo detectado no raio (" + sprintEnemyRange + " m)"
-                  : "Sprint: nenhum inimigo no raio configurado"
-              );
-            }
           }
         }
-
+        // The grace period keeps the sprint session alive across brief obstacles, but it
+        // must not keep charging once Link is no longer moving at sprint speed.
+        const sprintingNow = sprintActive && walking && horiz >= SPRINT_SPEED;
         const wasSprintCharging = sprintCharging;
-        sprintCharging = sprintingNow && st.clock >= sprintChargeAt && enemyNear;
+        sprintCharging = sprintingNow && enemyNear;
         if (sprintCharging) {
-          spendSegments(st, sprintCostPerSecond * frame.dt, "sprint");
-        } else if (wasSprintCharging) {
-          // Stop charging immediately when sprint ends or Link leaves the enemy radius.
+          spendSegments(st, sprintCostPerSecond * frame.dt);
+        } else if (wasSprintCharging && !sprintingNow) {
+          // Sprint is the exception to the normal regen delay: resume on the next frame.
           st.idle = cfg.regenDelay;
         }
 
         // Boomerang: only the throw has a cost. HoldItem was removed because it is not reliable.
-        if (entered && bodyName === "BoomerangThrow") spendSegments(st, boomerangCost, "boomerang");
+        if (entered && bodyName === "BoomerangThrow") spendSegments(st, boomerangCost);
 
         // Hookshot: charges only at the start of the shot.
-        if (entered && bodyName === "HookshotShoot") spendSegments(st, hookshotCost, "hookshot");
+        if (entered && bodyName === "HookshotShoot") spendSegments(st, hookshotCost);
 
         // LiftUp starts a persistent session: drains 1/s even after the
         // animation changes to Wait. The session only ends when LiftThrow is detected.
         if (entered && bodyName === "LiftUp" && !liftDrainActive) {
-          startExternalHold(st, liftStartCost, 0, "lift-object")
+          startExternalHold(st, liftStartCost, 0);
           liftDrainActive = true;
           heldLifeLast = null;
         }
         // If a boost cleared the internal drain state, it resumes without charging the entry again.
         if (liftDrainActive && !st.holding) {
-          startExternalHold(st, 0, 0, "lift-object")
+          startExternalHold(st, 0, 0);
         }
 
         // Hammer: 1 hit = one rise of the hammer voice (the CutS1 body can stay the same between
         // hits, so we do not use the body change). Vertical 4 segments; horizontal 3.
         if (hammerActive && voiceName !== prevVoiceName) {
           const horizontal = voiceName === "VoiceHammerAttackHorizontal";
-          spendSegments(st, horizontal ? hammerHorizontalCost : hammerVerticalCost, horizontal ? "hammer-horizontal" : "hammer-vertical");
+          spendSegments(st, horizontal ? hammerHorizontalCost : hammerVerticalCost);
         }
         // Deku Stick: charges when the body advances between CutS1/CutS2/CutS3
         // during BasicAttack. Some hits repeat the same CutS1 body; in those
@@ -1170,24 +942,17 @@ function Stamina() {
           const newBodyHit = entered;
           const repeatedBodyHit = !entered && attackVoice && voiceName !== prevVoiceName;
           if (newBodyHit || repeatedBodyHit) {
-            spendSegments(st, cfg.cost.attack, "deku-stick-hit");
+            spendSegments(st, cfg.cost.attack);
           }
         }
       } else {
         wallLockedTime = 0;
         sprintActive = false;
         sprintCharging = false;
-        sprintFastAt = -Infinity;
-        sprintChargeAt = -Infinity;
-        rollStartedAt = -Infinity;
         enemyNear = false;
-        enemyPollRemaining = 0;
-        diagnosticLastGait = null;
         rangedCancelRequested = false;
-        diagnosticLastRangedAnimationSignature = "";
         if (rangedBow.isDraining()) stopExternalHold(st);
         rangedBow.reset();
-        rangedAmmoPollRemaining = 0;
         if (!inPlay) {
           if (liftDrainActive) stopExternalHold(st);
           liftDrainActive = false;
@@ -1206,7 +971,7 @@ function Stamina() {
           liftDrainActive = false;
           heldLifeLast = null;
         }
-        if (inPlay && entered) spendSegments(st, liftThrowCost, "lift-throw");
+        if (inPlay && entered) spendSegments(st, liftThrowCost);
       }
       // LiftPut ends both inventory items and generic objects (rocks,
       // chickens, etc.) started by LiftUp. Costs no stamina.
@@ -1329,17 +1094,7 @@ function Stamina() {
       if (inPlay && behaviour && behaviour !== lastBehaviour) onEnter(st, behaviour);
       lastBehaviour = behaviour;
 
-      diagnosticTraceFlushRemaining -= frame.dt;
-      if (diagnosticTraceFlushRemaining <= 0) {
-        diagnosticTraceFlushRemaining = 1.0;
-        flushDiagnosticAggregates();
-      }
-      diagnosticUiPollRemaining -= frame.dt;
-      if (diagnosticHud && (diagnosticsEnabled !== diagnosticWasEnabled || (diagnosticsEnabled && diagnosticUiPollRemaining <= 0))) {
-        diagnosticWasEnabled = diagnosticsEnabled;
-        diagnosticUiPollRemaining = 0.25;
-        try { diagnosticHud.update(h(DiagnosticPanel, {})); } catch (_e) {}
-      }
+
 
       // Uses the final colour as part of the key: the bar redraws when an RGB channel actually changes,
       // without limiting the fades to a few visible steps.
@@ -1375,6 +1130,6 @@ if (HAS_DPAD) {
 } else {
   mount(h(Stamina, {}), { surface: "hud", region: "top-left", id: "stamina", title: "Estamina RMX", margin: 96 });
 }
-diagnosticHud = mount(h(DiagnosticPanel, {}));
+
 
 
