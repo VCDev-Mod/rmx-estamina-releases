@@ -372,18 +372,10 @@ let sprintCostEnabled = false;
 let sprintCostPerSecond = 1;
 let hylianGuardCost = 1;
 let attackNoChargeCost = 3;
-// Sprint uses Longshot's real gait state; controller buttons are never read.
-// A recent roll delays the roll-to-sprint cost by 0.5 s; direct Longshot Sprint is immediate.
+// Sprint is detected from Longshot's player.state().gait, not controller buttons.
+// The grace keeps the cost stable through brief airborne transitions.
 const SPRINT_GRACE = 1.0;
 const SPRINT_KEEP = 4.7;
-const SPRINT_ROLL_WINDOW = 2.5;
-const SPRINT_ROLL_DELAY = 0.5;
-const SPRINT_ENEMY_POLL = 0.15;
-let sprintEnemyRange = 8;
-let rollStartedAt = -Infinity;
-let sprintChargeAt = -Infinity;
-let enemyNear = false;
-let enemyPollRemaining = 0;
 let sprintFastAt = -Infinity;
 let sprintCharging = false;
 let sprintActive = false;
@@ -480,7 +472,6 @@ function loadConfig(): void {
   climbCostPerSecond = num("cost_climb", 1);
   sprintCostEnabled = flag("sprint_cost_enabled");
   sprintCostPerSecond = num("cost_sprint", 1);
-  sprintEnemyRange = num("sprint_enemy_range", 8);
   hylianGuardCost = num("cost_hylian_guard", 1);
   attackNoChargeCost = num("cost_attack_no_charge", 3);
   // appearance
@@ -1049,89 +1040,31 @@ function Stamina() {
         // Hylian Shield: each detected block (CrouchGuardFailHit body) charges 1.
         if (entered && bodyName === "CrouchGuardFailHit") spendSegments(st, hylianGuardCost, "hylian-shield-block");
 
-        // Sprint (F1 toggle): the gait identifies the real dash, not a controller button.
-        // A roll seen shortly before sprint adds a 0.5 s delay; direct Longshot Sprint (L3) is immediate.
-        if (entered && bodyName === "Rolling") {
-          rollStartedAt = st.clock;
-          sprintActive = false;
-          sprintChargeAt = -Infinity;
-          if (diagnosticsEnabled) addDiagnosticEvent(st.clock, "Rolamento detectado: aguardando possível sprint por 0,5 s");
-        }
+        // Sprint (F1 toggle): use Longshot's gait classification. "sprint" is the
+        // game's dash state, whether started by R3/Longshot Sprint or by rolling with A.
+        // No button, pre-roll animation or nearby enemy is required for the cost.
         const aiming = (behaviour ?? "").startsWith("LockOn") || rangedBow.isDraining();
         const airborne = behaviour === "Jump" || behaviour === "Land" || behaviour === "Fall" || bodyName === "Jump" || bodyName === "Land" || bodyName === "Fall";
         const horiz = sp?.horiz ?? 0;
         const sprintGaitNow = playerGait === "sprint";
         const sprintAirborneGrace = sprintActive && airborne && horiz >= SPRINT_KEEP && st.clock - sprintFastAt <= SPRINT_GRACE;
-
         if (!sprintCostEnabled || aiming) {
           sprintActive = false;
-          sprintChargeAt = -Infinity;
-          enemyNear = false;
-          enemyPollRemaining = 0;
         } else if (sprintGaitNow) {
-          if (!sprintActive) {
-            const sinceRoll = st.clock - rollStartedAt;
-            const startedAfterRoll = sinceRoll >= 0 && sinceRoll <= SPRINT_ROLL_WINDOW;
-            sprintChargeAt = startedAfterRoll ? rollStartedAt + SPRINT_ROLL_DELAY : st.clock;
-            rollStartedAt = -Infinity; // consume this roll so a later direct sprint is not delayed
-            if (diagnosticsEnabled) {
-              addDiagnosticEvent(
-                st.clock,
-                startedAfterRoll
-                  ? "Sprint iniciado após rolamento: cobrança liberada 0,5 s após o roll"
-                  : "Sprint iniciado diretamente: cobrança sem atraso"
-              );
-            }
-          }
           sprintActive = true;
           sprintFastAt = st.clock;
         } else if (sprintAirborneGrace) {
-          // Preserve the last actual sprint timestamp; do not renew the airborne grace.
+          // Preserve the timestamp of the last real sprint gait; do not renew the grace mid-air.
         } else if (sprintActive && st.clock - sprintFastAt > SPRINT_GRACE) {
           sprintActive = false;
-          sprintChargeAt = -Infinity;
         }
-
         const sprintingNow = sprintCostEnabled && !aiming && (sprintGaitNow || sprintAirborneGrace);
-        // The restored enemy gate is polled only during a real sprint session and after its roll delay.
-        if (!sprintingNow || st.clock < sprintChargeAt) {
-          enemyNear = false;
-          enemyPollRemaining = 0;
-        } else {
-          enemyPollRemaining -= frame.dt;
-          if (enemyPollRemaining <= 0) {
-            enemyPollRemaining = SPRINT_ENEMY_POLL;
-            const wasEnemyNear = enemyNear;
-            enemyNear = false;
-            try {
-              const pos = ps?.position;
-              if (pos) {
-                enemyNear = list({
-                  typePrefix: "Enemy_",
-                  near: { position: pos, within: sprintEnemyRange },
-                  limit: 1,
-                }).length > 0;
-              }
-            } catch (_e) {
-              enemyNear = false;
-            }
-            if (diagnosticsEnabled && enemyNear !== wasEnemyNear) {
-              addDiagnosticEvent(
-                st.clock,
-                enemyNear
-                  ? "Sprint: inimigo detectado no raio (" + sprintEnemyRange + " m)"
-                  : "Sprint: nenhum inimigo no raio configurado"
-              );
-            }
-          }
-        }
-
         const wasSprintCharging = sprintCharging;
-        sprintCharging = sprintingNow && st.clock >= sprintChargeAt && enemyNear;
+        sprintCharging = sprintingNow;
         if (sprintCharging) {
           spendSegments(st, sprintCostPerSecond * frame.dt, "sprint");
         } else if (wasSprintCharging) {
-          // Stop charging immediately when sprint ends or Link leaves the enemy radius.
+          // Sprint is the exception to the normal regen delay: resume on the next frame.
           st.idle = cfg.regenDelay;
         }
 
@@ -1178,10 +1111,6 @@ function Stamina() {
         sprintActive = false;
         sprintCharging = false;
         sprintFastAt = -Infinity;
-        sprintChargeAt = -Infinity;
-        rollStartedAt = -Infinity;
-        enemyNear = false;
-        enemyPollRemaining = 0;
         diagnosticLastGait = null;
         rangedCancelRequested = false;
         diagnosticLastRangedAnimationSignature = "";

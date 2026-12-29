@@ -1,4 +1,4 @@
-# RMX-Stamina — v1.7.12 (enemy-gated sprint and roll delay)
+# RMX-Stamina — v1.7.11 (Longshot sprint gait detection)
 
 A configurable stamina system for Longshot, with a segmented HUD bar, action costs, continuous drains, exhaustion handling, Poe Boost, and Agony Stone Reward Boost.
 
@@ -40,7 +40,7 @@ The alert sounds in `sounds/` are free sound effects without copyright, converte
 - Audio and visual alerts for low stamina and exhaustion.
 - Climbing: costs 1 segment per second while moving on a wall; a wall jump costs the same as a normal jump. Without stamina, climbing slows down for 2 seconds and then releases the wall automatically (B).
 - Hylian Shield (crouched guard): costs 1 segment per block. The common shield block keeps its own cost.
-- Sprint (optional, off by default): stamina is spent per second only while an enemy is within the configured range. After a detected roll, sprint charging begins 0.5 s after the roll; direct Longshot Sprint (L3), which skips rolling, charges immediately. Detection uses the actual Longshot `sprint` gait, not a controller button. The bar blinks while sprint is charging.
+- Sprint (optional, off by default): while Link's actual `sprint` gait is active, stamina is spent per second. It recognizes both Longshot Sprint (R3) and the game's native roll-to-sprint transition; it does not depend on the controller button, a preceding roll animation or a nearby enemy. The bar blinks in its normal color while sprint is charging.
 - Attacks without a charge (spin and reverse attacks): cost 3 segments when not preceded by a sword charge.
 - Bow and slingshot: aiming while moving does not spend stamina unless the bow is drawn.
 - All of the above costs are configurable in the Longshot F1 settings and included in the balance presets.
@@ -52,7 +52,7 @@ The RMX-Stamina settings page in Longshot includes:
 - HUD position, visibility, style, and color.
 - Boost color and optional custom HEX color.
 - Reward Boost activation.
-- Balance preset, stamina costs, sprint enemy range, and regeneration settings.
+- Balance preset, stamina costs, and regeneration settings.
 
 ## License
 
@@ -79,10 +79,3 @@ Performance safeguards:
 - Movement speed is estimated from successive player positions; it does not depend on the `velocity` field, which may be unavailable in this Longshot build. This estimate is diagnostic only and does not change gameplay logic.
 
 To collect a useful report, test the bow and slingshot through pull / move / dodge / fire / stow, then run `sync-longshot-log.cmd`. The log will contain the `[RMX-DIAG]` event lines.
-
-
-## Source code and test snapshots
-
-The public source repository is [VCDev-Mod/rmx-estamina-releases](https://github.com/VCDev-Mod/rmx-estamina-releases). Historical test snapshots are listed in [test-versions/README.md](test-versions/README.md).
-
-**Current test package:** [RMX-Stamina v1.7.12 ZIP](https://github.com/VCDev-Mod/rmx-estamina-releases/blob/main/dist/rmx-stamina-v1.7.12-sprint-enemy-roll-delay.zip).
