@@ -1,11 +1,10 @@
 #:schema https://longshot.magicbean.dev/schemas/mod.schema.json
 id = "vcdev-mod/rmx-stamina"
 name = "RMX-Stamina"
-version = "1.7.12"
+version = "1.7.7-test.1"
 description = "A configurable 16-segment stamina HUD with Poe and equipment boosts, conditional Gold Skulltula reward swapping, and held-object stamina tracking."
 author = "RMX-Stamina"
 api = "0.1"
-requires = ["player.state.gait"]
 runtime = "js"
 entry = "src/main.ts"
 permissions = ["ui.hud", "state.read", "state.write", "storage", "actors.read", "actors.animate", "audio", "input.write", "items.read"]
@@ -303,14 +302,14 @@ step = 1
 id = "sprint_cost_enabled"
 type = "toggle"
 label = "Cost: Sprint"
-help = "When on, sprint spends stamina per second only while an Enemy_* actor is within Sprint: Enemy Range. A detected roll adds a 0.5 s delay; direct Longshot Sprint (L3) charges immediately. Off by default."
+help = "When on, running at sprint speed spends stamina continuously. Off by default."
 default = false
 
 [[settings]]
 id = "cost_sprint"
 type = "number"
 label = "Cost: Sprint (per second)"
-help = "Stamina spent per second while sprinting near an enemy, when Cost: Sprint is on (segments)."
+help = "Stamina spent per second while sprinting, when Cost: Sprint is on (segments)."
 default = 1
 min = 0
 max = 16
@@ -320,18 +319,8 @@ step = 0.5
 id = "sprint_enemy_range"
 type = "number"
 label = "Sprint: Enemy Range (m)"
-help = "Sprint only spends stamina when an Enemy_* actor is within this distance of Link (metres)."
+help = "Sprint only spends stamina when an enemy is within this distance of Link (metres)."
 default = 8
 min = 1
 max = 40
 step = 1
-
-
-
-
-[[settings]]
-id = "diagnostics_enabled"
-type = "toggle"
-label = "Diagnóstico: HUD e log de eventos"
-help = "Exibe estado de Link, velocidade estimada, inventário de arco/estilingue e custos de estamina. As consultas e os registros são limitados para reduzir o impacto no desempenho."
-default = true
