@@ -118,12 +118,14 @@ let lastKey = "";
 let lastBehaviour: string | null = null;
 let prevBodyName = "";
 let prevVoiceName = "";
-// Bow and slingshot: animation-driven ranged lifecycle. One tracker only.
+// Bow and slingshot: aiming tied to Link's body state (see src/ranged.ts). One tracker only.
 const rangedBow = new RangedTracker(BOW_SETS);
 let rangedAmmoPollRemaining = 0;
 let rangedCancelRequested = false;
 let rangedCancelButtonWasPressed = false;
-let diagnosticLastRangedAnimationSignature = "";
+let rangedAimButtonHeld = false;
+let diagnosticLastAimHeld: boolean | null = null;
+let rangedTracePollRemaining = 0;
 
 // Diagnostic polling is opt-in by setting, enabled by default in this test build.
 let diagnosticsEnabled = true;
@@ -159,24 +161,16 @@ function readRangedAmmo(weapon: RangedWeapon): RangedAmmoSnapshot {
   const counts = [normal, fire, ice, light].filter((v): v is number => v !== null);
   return { slingshot: null, bow: counts.length ? counts.reduce((sum, v) => sum + v, 0) : null };
 }
-function rangedWeaponFromAnimations(names: readonly string[]): RangedWeapon | null {
-  if (names.some((name) => /slingshot|slingShot/i.test(name))) return "slingshot";
-  const rangedAnimation = names.some((name) => BOW_SETS.bowCharge.includes(name) || BOW_SETS.shoot.includes(name));
-  if (!rangedAnimation) return null;
-  if (diagnosticInventory.slingshot === undefined) diagnosticInventory.slingshot = readHeldItem("Weapon_Range_SlingShot");
-  if (diagnosticInventory.bow === undefined) diagnosticInventory.bow = readHeldItem("Weapon_Range_Bow");
-  const sling = diagnosticInventory.slingshot;
-  const bow = diagnosticInventory.bow;
-  if (typeof sling === "number" && sling > 0 && !(typeof bow === "number" && bow > 0)) return "slingshot";
-  if (typeof bow === "number" && bow > 0 && !(typeof sling === "number" && sling > 0)) return "bow";
-  return "bow";
+function pullingWeaponFromAnimations(names: readonly string[]): RangedWeapon | null {
+  if (names.some((n) => BOW_SETS.slingshotCharge.includes(n))) return "slingshot";
+  if (names.some((n) => BOW_SETS.bowCharge.includes(n))) return "bow";
+  return null;
 }
 
 type DiagnosticEventLine = { clock: number; text: string };
 const diagnosticEvents: DiagnosticEventLine[] = [];
 const pendingContinuousSpend: Record<string, number> = {};
 let pendingRegen = 0, diagnosticLastRanged = "—";
-let diagnosticLastGait: string | null = null;
 let diagnosticMode = "?", diagnosticMap = "?", diagnosticAge = "?";
 let diagnosticBehaviour = "?", diagnosticBody = "?", diagnosticVoice = "?", diagnosticLife = "?", diagnosticPosition = "?";
 let diagnosticSpeed: { horizontal: number; vertical: number; total: number } | null = null;
@@ -232,15 +226,14 @@ function applyRangedEvent(st: StaminaState, ev: RangedEvent): void {
   switch (ev.type) {
     case "hold-start":
       diagnosticLastRanged = `Puxando ${ev.weapon === "bow" ? "arco" : "estilingue"}`;
-      startExternalHold(st, ev.chargeInitial ? 1 : 0, 0.6, `ranged:${ev.weapon}`);
+      startExternalHold(st, 1, 0.6, `ranged:${ev.weapon}`);
       return;
     case "drain-stop": stopExternalHold(st); return;
     case "shot":
-      if (ev.chargeRequired) spendSegments(st, 1, `ranged:${ev.weapon}:initial`);
-      diagnosticLastRanged = `Disparo ${ev.weapon === "bow" ? "arco" : "estilingue"} (${ev.signal}${ev.chargeRequired ? "; custo inicial" : "; puxada já cobrada"})`;
+      diagnosticLastRanged = `Disparo ${ev.weapon === "bow" ? "arco" : "estilingue"} (${ev.signal})`;
       addDiagnosticEvent(st.clock, diagnosticLastRanged); return;
-    case "hold-release":
-      diagnosticLastRanged = `Puxada encerrada pela animação (${ev.weapon === "bow" ? "arco" : "estilingue"})`;
+    case "aim-release":
+      diagnosticLastRanged = `Mira solta (${ev.weapon === "bow" ? "arco" : "estilingue"})`;
       addDiagnosticEvent(st.clock, diagnosticLastRanged); return;
     case "stow":
       diagnosticLastRanged = `Projétil guardado (${ev.weapon === "bow" ? "arco" : "estilingue"})`;
@@ -297,7 +290,7 @@ function DiagnosticPanel(): unknown {
       h(Text,{size:"small",outline:true},`Vida: ${diagnosticLife} | Pos: ${diagnosticPosition}`),
       h(Text,{size:"small",outline:true},`Velocidade estimada: ${sp}`),
       h(Text,{size:"small",outline:true},`ESTAMINA: ${st.current.toFixed(2)} / ${st.capacity.toFixed(2)} | ${diagnosticBarStatus()}`),
-      h(Text,{size:"small",outline:true},`Hold: ${st.holding?"SIM":"NÃO"} | origem: ${st.holdSource??"—"} | delay: ${st.holdWait.toFixed(2)}s | ranged: ${diagnosticLastRanged}`),
+      h(Text,{size:"small",outline:true},`ZL: ${rangedAimButtonHeld ? "PRESSIONADO" : "SOLTO"} | Hold: ${st.holding?"SIM":"NÃO"} | origem: ${st.holdSource??"—"} | delay: ${st.holdWait.toFixed(2)}s | ranged: ${diagnosticLastRanged}`),
       h(Text,{size:"small",outline:true},`Armas: estilingue ${itemCount("slingshot")} | arco ${itemCount("bow")} (item ${itemCount("bowItem")})`),
       h(Text,{size:"small",outline:true},`Munição: sementes ${itemCount("seeds")} | flechas N/F/G/L ${itemCount("arrowNormal")}/${itemCount("arrowFire")}/${itemCount("arrowIce")}/${itemCount("arrowLight")}`),
       h(Text,{size:"small",outline:true},`Outros: Hookshot ${itemCount("hookshot")} | Longshot ${itemCount("longshot")} | Bumerangue ${itemCount("boomerang")} | Bombas ${itemCount("bomb")} | Bombchus ${itemCount("bombchu")}`),
@@ -372,26 +365,26 @@ let sprintCostEnabled = false;
 let sprintCostPerSecond = 1;
 let hylianGuardCost = 1;
 let attackNoChargeCost = 3;
-// Sprint uses Longshot's real gait state; controller buttons are never read.
-// A recent roll delays the roll-to-sprint cost by 0.5 s; direct Longshot Sprint is immediate.
-const SPRINT_GRACE = 1.0;
-const SPRINT_KEEP = 4.7;
-const SPRINT_ROLL_WINDOW = 2.5;
-const SPRINT_ROLL_DELAY = 0.5;
-const SPRINT_ENEMY_POLL = 0.15;
-let sprintEnemyRange = 8;
-let rollStartedAt = -Infinity;
-let sprintChargeAt = -Infinity;
-let enemyNear = false;
-let enemyPollRemaining = 0;
-let sprintFastAt = -Infinity;
-let sprintCharging = false;
-let sprintActive = false;
+// Horizontal speed (m/s) above which Link walking counts as sprint.
+const SPRINT_SPEED = 4.9;
 // A Charge behaviour seen up to this time before the hit counts as a charge.
 const CHARGE_RECENT = 1.0;
 let lastChargeBehaviourAt = -Infinity;
-// Climbing and automatic wall release.
+// Sprint, climbing and automatic wall release.
+const SPRINT_ROLL_WINDOW = 2.5;   // seconds after rolling in which fast walking becomes sprint
+const SPRINT_STOP = 1.5;          // below this Link has stopped: sprint ends immediately
+const SPRINT_GRACE = 1.0;         // s without sprint speed before the session ends (obstacles)
+let sprintFastAt = -Infinity;
+// Sprint only costs stamina with an enemy (Enemy_*) within sprintEnemyRange metres of Link.
+const SPRINT_ENEMY_POLL = 0.15;   // s between actor lookups
+let sprintEnemyRange = 8;
+let enemyNear = false;
+let enemyPollRemaining = 0;
+let sprintCharging = false;       // sprint active AND enemy nearby: charges and blinks
+const SPRINT_KEEP = 4.7;          // speed that keeps the session alive: normal walking on the stick reaches ~4.5 m/s
 const CLIMB_MOVE_MIN = 0.05;      // m/s: standing still on the wall costs nothing
+let rollStartedAt = -Infinity;
+let sprintActive = false;
 let wallLockedNow = false;        // on the wall with the bar empty: releases with B and locks the analog stick
 let wallReleaseSent = false;
 const WALL_RELEASE_DELAY = 2.0;   // s on the wall with the bar empty before releasing automatically
@@ -646,6 +639,8 @@ changed.on((e) => {
 const poeOn = (): boolean => st.poe > 0;
 
 pad.intercept((draft) => {
+  // Capture logical ZL independently of animation layering.
+  rangedAimButtonHeld = draft.buttons.zl === true;
   // B puts away a loaded bow/slingshot projectile. Detect the press edge once,
   // using the logical B button after the player's controller mapping.
   const cancelButtonPressed = draft.buttons.b === true;
@@ -843,11 +838,6 @@ function Stamina() {
   useFrame((frame) => {
     try {
       const ps = playerState();
-      const playerGait = (ps as (PlayerSnapshot & { gait?: string | null }) | null)?.gait ?? null;
-      if (diagnosticsEnabled && playerGait !== diagnosticLastGait) {
-        diagnosticLastGait = playerGait;
-        addDiagnosticEvent(st.clock, `Marcha do Link: ${playerGait ?? "indisponível"}`);
-      }
       sampleDiagnosticSpeed(ps?.position, frame.dt);
       diagnosticReadWindowSeconds += frame.dt;
       if (diagnosticReadWindowSeconds >= 5) {
@@ -997,22 +987,26 @@ function Stamina() {
         // session; the shot animation (in any slot) ends it without a second segment charge.
         const rangedAnimationNames = slots.map((slot) => slot.name ?? "");
         const rangedNames = [bodyName, ...rangedAnimationNames];
-        const rangedWeaponHint = rangedWeaponFromAnimations(rangedNames);
+        const pullingWeapon = pullingWeaponFromAnimations(rangedNames);
         const shootingNow = rangedNames.some((name) => BOW_SETS.shoot.includes(name));
-        const rangedAnimationSignature = rangedNames.filter((name) => /bow|sling|shot|arrow|projectile/i.test(name)).join("/");
-        if (diagnosticsEnabled && rangedAnimationSignature !== diagnosticLastRangedAnimationSignature) {
-          diagnosticLastRangedAnimationSignature = rangedAnimationSignature;
-          addDiagnosticEvent(st.clock, `Animações ranged: ${rangedAnimationSignature || "nenhuma"}`);
+        if (diagnosticsEnabled && diagnosticLastAimHeld !== rangedAimButtonHeld) {
+          diagnosticLastAimHeld = rangedAimButtonHeld;
+          addDiagnosticEvent(st.clock, `Mira ZL ${rangedAimButtonHeld ? "pressionada" : "solta"}`);
+        }
+        rangedTracePollRemaining -= frame.dt;
+        if (diagnosticsEnabled && rangedBow.hasLoadedProjectile() && rangedTracePollRemaining <= 0) {
+          addDiagnosticEvent(st.clock, `Ranged: ZL=${rangedAimButtonHeld ? "ON" : "OFF"}; animações=${rangedNames.filter(Boolean).join("/") || "—"}`);
+          rangedTracePollRemaining = 1.0;
         }
         rangedAmmoPollRemaining = Math.max(0, rangedAmmoPollRemaining - frame.dt);
-        const watchedWeapon = rangedBow.getLoadedWeapon() ?? rangedWeaponHint;
+        const watchedWeapon = rangedBow.getLoadedWeapon() ?? pullingWeapon;
         let ammoSnapshot: RangedAmmoSnapshot | null = null;
-        if (watchedWeapon !== null &&
+        if (watchedWeapon !== null && !shootingNow &&
             (!rangedBow.hasLoadedProjectile() || rangedAmmoPollRemaining <= 0)) {
           ammoSnapshot = readRangedAmmo(watchedWeapon);
           rangedAmmoPollRemaining = 0.5;
         }
-        for (const ev of rangedBow.update(bodyName, rangedAnimationNames, ammoSnapshot, rangedWeaponHint, frame.dt)) applyRangedEvent(st, ev);
+        for (const ev of rangedBow.update(bodyName, rangedAnimationNames, ammoSnapshot, rangedAimButtonHeld)) applyRangedEvent(st, ev);
         if (!rangedBow.hasLoadedProjectile()) rangedAmmoPollRemaining = 0;
 
         // Spin attack (ChargeAttack / ChargeAttackReverse) with no charge seen before: charges 3.
@@ -1049,89 +1043,52 @@ function Stamina() {
         // Hylian Shield: each detected block (CrouchGuardFailHit body) charges 1.
         if (entered && bodyName === "CrouchGuardFailHit") spendSegments(st, hylianGuardCost, "hylian-shield-block");
 
-        // Sprint (F1 toggle): the gait identifies the real dash, not a controller button.
-        // A roll seen shortly before sprint adds a 0.5 s delay; direct Longshot Sprint (L3) is immediate.
-        if (entered && bodyName === "Rolling") {
-          rollStartedAt = st.clock;
-          sprintActive = false;
-          sprintChargeAt = -Infinity;
-          if (diagnosticsEnabled) addDiagnosticEvent(st.clock, "Rolamento detectado: aguardando possível sprint por 0,5 s");
-        }
+        // Sprint (F1 toggle): only after rolling and walking fast (roll button held).
+        // Aiming never counts. The session continues while the speed stays high.
+        if (entered && bodyName === "Rolling") rollStartedAt = st.clock;
         const aiming = (behaviour ?? "").startsWith("LockOn") || rangedBow.isDraining();
+        // Jumping, stepping up and falling during sprint do not end the session.
         const airborne = behaviour === "Jump" || behaviour === "Land" || behaviour === "Fall" || bodyName === "Jump" || bodyName === "Land" || bodyName === "Fall";
+        const onFoot = behaviour === "Walk" && bodyName === "Move";
+        const walking = !aiming && sp !== null && (onFoot || (sprintActive && airborne));
         const horiz = sp?.horiz ?? 0;
-        const sprintGaitNow = playerGait === "sprint";
-        const sprintAirborneGrace = sprintActive && airborne && horiz >= SPRINT_KEEP && st.clock - sprintFastAt <= SPRINT_GRACE;
-
-        if (!sprintCostEnabled || aiming) {
+        // Session: starts with rolling + fast walking and continues while the speed stays high.
+        // Short speed drops (obstacles) only end the session after SPRINT_GRACE.
+        if (!sprintCostEnabled || !walking || horiz < SPRINT_STOP) {
           sprintActive = false;
-          sprintChargeAt = -Infinity;
-          enemyNear = false;
-          enemyPollRemaining = 0;
-        } else if (sprintGaitNow) {
-          if (!sprintActive) {
-            const sinceRoll = st.clock - rollStartedAt;
-            const startedAfterRoll = sinceRoll >= 0 && sinceRoll <= SPRINT_ROLL_WINDOW;
-            sprintChargeAt = startedAfterRoll ? rollStartedAt + SPRINT_ROLL_DELAY : st.clock;
-            rollStartedAt = -Infinity; // consume this roll so a later direct sprint is not delayed
-            if (diagnosticsEnabled) {
-              addDiagnosticEvent(
-                st.clock,
-                startedAfterRoll
-                  ? "Sprint iniciado após rolamento: cobrança liberada 0,5 s após o roll"
-                  : "Sprint iniciado diretamente: cobrança sem atraso"
-              );
-            }
-          }
+        } else if (horiz >= SPRINT_SPEED && (sprintActive || st.clock - rollStartedAt <= SPRINT_ROLL_WINDOW)) {
           sprintActive = true;
           sprintFastAt = st.clock;
-        } else if (sprintAirborneGrace) {
-          // Preserve the last actual sprint timestamp; do not renew the airborne grace.
-        } else if (sprintActive && st.clock - sprintFastAt > SPRINT_GRACE) {
-          sprintActive = false;
-          sprintChargeAt = -Infinity;
+        } else if (sprintActive && horiz >= SPRINT_KEEP) {
+          sprintFastAt = st.clock;
         }
-
-        const sprintingNow = sprintCostEnabled && !aiming && (sprintGaitNow || sprintAirborneGrace);
-        // The restored enemy gate is polled only during a real sprint session and after its roll delay.
-        if (!sprintingNow || st.clock < sprintChargeAt) {
+        if (sprintActive && st.clock - sprintFastAt > SPRINT_GRACE) sprintActive = false;
+        // Charges only with an enemy nearby (checked every 0.15 s, only while sprint is active).
+        if (!sprintActive) {
           enemyNear = false;
           enemyPollRemaining = 0;
         } else {
           enemyPollRemaining -= frame.dt;
           if (enemyPollRemaining <= 0) {
             enemyPollRemaining = SPRINT_ENEMY_POLL;
-            const wasEnemyNear = enemyNear;
             enemyNear = false;
             try {
               const pos = ps?.position;
-              if (pos) {
-                enemyNear = list({
-                  typePrefix: "Enemy_",
-                  near: { position: pos, within: sprintEnemyRange },
-                  limit: 1,
-                }).length > 0;
-              }
+              if (pos) enemyNear = list({ typePrefix: "Enemy_", near: { position: pos, within: sprintEnemyRange }, limit: 1 }).length > 0;
             } catch (_e) {
               enemyNear = false;
             }
-            if (diagnosticsEnabled && enemyNear !== wasEnemyNear) {
-              addDiagnosticEvent(
-                st.clock,
-                enemyNear
-                  ? "Sprint: inimigo detectado no raio (" + sprintEnemyRange + " m)"
-                  : "Sprint: nenhum inimigo no raio configurado"
-              );
-            }
           }
         }
-
+        // The grace period keeps the sprint session alive across brief obstacles, but it
+        // must not keep charging once Link is no longer moving at sprint speed.
+        const sprintingNow = sprintActive && walking && horiz >= SPRINT_SPEED;
         const wasSprintCharging = sprintCharging;
-        sprintCharging = sprintingNow && st.clock >= sprintChargeAt && enemyNear;
+        sprintCharging = sprintingNow && enemyNear;
         if (sprintCharging) {
           spendSegments(st, sprintCostPerSecond * frame.dt, "sprint");
-        } else if (wasSprintCharging) {
-          // Stop charging immediately when sprint ends or Link leaves the enemy radius.
+        } else if (wasSprintCharging && !sprintingNow) {
+          // Sprint is the exception to the normal regen delay: resume on the next frame.
           st.idle = cfg.regenDelay;
         }
 
@@ -1177,14 +1134,11 @@ function Stamina() {
         wallLockedTime = 0;
         sprintActive = false;
         sprintCharging = false;
-        sprintFastAt = -Infinity;
-        sprintChargeAt = -Infinity;
-        rollStartedAt = -Infinity;
         enemyNear = false;
-        enemyPollRemaining = 0;
-        diagnosticLastGait = null;
         rangedCancelRequested = false;
-        diagnosticLastRangedAnimationSignature = "";
+        rangedAimButtonHeld = false;
+        diagnosticLastAimHeld = null;
+        rangedTracePollRemaining = 0;
         if (rangedBow.isDraining()) stopExternalHold(st);
         rangedBow.reset();
         rangedAmmoPollRemaining = 0;
