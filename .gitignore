@@ -4,6 +4,10 @@ logs/
 *.log
 *.log.*
 
+# Internal development handoff
+handoff.md
+**/handoff.md
+
 # Local scripts and machine-specific helpers
 sync-longshot-log.ps1
 sync-longshot-log.cmd
