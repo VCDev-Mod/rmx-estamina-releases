@@ -78,4 +78,4 @@ Performance safeguards:
 - Existing Bomb/Bombchu counter polling is reduced to 0.3 seconds.
 - Movement speed is estimated from successive player positions; it does not depend on the `velocity` field, which may be unavailable in this Longshot build. This estimate is diagnostic only and does not change gameplay logic.
 
-To collect a useful report, test the bow and slingshot through pull / move / dodge / fire / stow, then run `sync-longshot-log.cmd`. The log will contain the `[RMX-DIAG]` event lines.
+To collect a useful report, test the bow and slingshot through pull / move / dodge / fire / stow, then review the local Longshot log for `[RMX-DIAG]` event lines. Before sharing excerpts, remove personal paths, profile/save identifiers, and unrelated environment details. Do not commit raw diagnostic logs.
