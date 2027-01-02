@@ -1,13 +1,13 @@
 // Bow and slingshot stamina follows Link's ranged animation lifecycle.
-// Animation states start/stop the hold; ammo decrease is a fallback shot signal.
+// Animation states start/stop the hold; shooting animation or ammo decrease charges a shot.
 // Controller buttons are deliberately not used to decide stamina costs.
 
 export type RangedWeapon = "slingshot" | "bow";
 
 export type RangedEvent =
-  | { type: "hold-start"; weapon: RangedWeapon; chargeInitial: boolean }
+  | { type: "hold-start"; weapon: RangedWeapon }
   | { type: "drain-stop"; weapon: RangedWeapon }
-  | { type: "shot"; weapon: RangedWeapon; signal: "animation" | "ammo"; chargeRequired: boolean }
+  | { type: "shot"; weapon: RangedWeapon; signal: "animation" | "ammo" }
   | { type: "hold-release"; weapon: RangedWeapon }
   | { type: "stow"; weapon: RangedWeapon };
 
@@ -35,13 +35,13 @@ export class RangedTracker {
   private lastAmmo: RangedAmmoSnapshot | null = null;
   private waitForPullReset = false;
   private missingPullSeconds = 0;
-  private paidShotPending = false;
+  private shotPending = false;
   private pendingShotWeapon: RangedWeapon | null = null;
 
   constructor(private readonly sets: RangedSets) {}
 
   isDraining(): boolean { return this.draining; }
-  hasLoadedProjectile(): boolean { return this.projectileLoaded || this.paidShotPending; }
+  hasLoadedProjectile(): boolean { return this.projectileLoaded || this.shotPending; }
   getLoadedWeapon(): RangedWeapon | null { return this.loadedWeapon ?? this.pendingShotWeapon; }
 
   private stopSession(out: RangedEvent[]): void {
@@ -58,11 +58,11 @@ export class RangedTracker {
   stowProjectile(): RangedEvent[] {
     const out: RangedEvent[] = [];
     const weapon = this.loadedWeapon ?? this.pendingShotWeapon;
-    const wasLoaded = this.projectileLoaded || this.paidShotPending;
+    const wasLoaded = this.projectileLoaded || this.shotPending;
     this.stopSession(out);
     if (wasLoaded && weapon !== null) {
       this.waitForPullReset = true;
-      this.paidShotPending = false;
+      this.shotPending = false;
       this.pendingShotWeapon = null;
       out.push({ type: "stow", weapon });
     }
@@ -87,27 +87,24 @@ export class RangedTracker {
 
     const previousAmmo = this.lastAmmo;
     const ammoWeapon = this.loadedWeapon ?? this.pendingShotWeapon;
-    const ammoDropped = (this.projectileLoaded || this.paidShotPending) && ammoWeapon !== null &&
+    const ammoDropped = (this.projectileLoaded || this.shotPending) && ammoWeapon !== null &&
       ammo !== null && previousAmmo !== null &&
       (ammoWeapon === "slingshot"
         ? ammo.slingshot !== null && previousAmmo.slingshot !== null && ammo.slingshot < previousAmmo.slingshot
         : ammo.bow !== null && previousAmmo.bow !== null && ammo.bow < previousAmmo.bow);
     if (ammo !== null) this.lastAmmo = { ...ammo };
 
-    // A direct ZR item use may go straight to the shot animation without a held-pull
-    // state. Charge that shot once; a session that already paid its initial segment
-    // never pays a second time when it fires.
+    // Charge exactly once when a projectile is fired. Holding a drawn projectile may
+    // accumulate the separate per-second drain, but drawing/stowing is not a shot.
     if (!this.waitForPullReset && (shootingStarted || ammoDropped)) {
-      const hadPaidProjectile = this.projectileLoaded || this.paidShotPending;
       const weapon = this.loadedWeapon ?? this.pendingShotWeapon ?? weaponHint;
       this.stopSession(out);
-      this.paidShotPending = false;
+      this.shotPending = false;
       this.pendingShotWeapon = null;
       if (weapon !== null) {
         out.push({
           type: "shot", weapon,
           signal: shootingNow ? "animation" : "ammo",
-          chargeRequired: !hadPaidProjectile,
         });
       }
       this.waitForPullReset = true;
@@ -143,11 +140,10 @@ export class RangedTracker {
       this.projectileLoaded = true;
       this.draining = true;
       this.loadedWeapon = weaponHint ?? this.pendingShotWeapon ?? (slingshotPullingNow ? "slingshot" : "bow");
-      const chargeInitial = !this.paidShotPending;
-      this.paidShotPending = true;
+      this.shotPending = true;
       this.pendingShotWeapon = this.loadedWeapon;
       this.missingPullSeconds = 0;
-      out.push({ type: "hold-start", weapon: this.loadedWeapon, chargeInitial });
+      out.push({ type: "hold-start", weapon: this.loadedWeapon });
     }
     return out;
   }
@@ -161,7 +157,7 @@ export class RangedTracker {
     this.lastAmmo = null;
     this.waitForPullReset = false;
     this.missingPullSeconds = 0;
-    this.paidShotPending = false;
+    this.shotPending = false;
     this.pendingShotWeapon = null;
   }
 }

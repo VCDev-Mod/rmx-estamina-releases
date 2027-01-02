@@ -56,4 +56,4 @@ The event log uses the `[RMX-DIAG]` prefix in Longshot's log. Discrete actions a
 
 The public source repository is [VCDev-Mod/rmx-estamina-releases](https://github.com/VCDev-Mod/rmx-estamina-releases). Historical test snapshots are listed in [test-versions/README.md](test-versions/README.md).
 
-**Current test package:** [RMX-Stamina v1.7.12 ZIP](https://github.com/VCDev-Mod/rmx-estamina-releases/blob/main/dist/rmx-stamina-v1.7.12-sprint-enemy-roll-delay.zip).
+**Current test package:** [RMX-Stamina v1.7.13 ZIP](https://github.com/VCDev-Mod/rmx-estamina-releases/releases/download/1.7.13/RMX-Stamina-Longshot-Mod-v1.7.13.zip).

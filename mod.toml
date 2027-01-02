@@ -1,17 +1,18 @@
 #:schema https://longshot.magicbean.dev/schemas/mod.schema.json
 id = "vcdev-mod/rmx-stamina"
 name = "RMX-Stamina"
-version = "1.7.12"
-description = "A configurable 16-segment stamina HUD with Poe and equipment boosts, conditional Gold Skulltula reward swapping, and held-object stamina tracking."
+# Keep this as MAJOR.MINOR.PATCH; beta labeling belongs to the mod index.
+version = "1.7.13"
+description = "A configurable 16-segment stamina HUD with separate Poe and Big Poe boost durations, Iron Boots movement drain, Mirror Shield cost reduction, tunic-linked balance presets, equipment boosts, Gold Skulltula rewards, and held-object stamina tracking."
 author = "RMX-Stamina"
 api = "0.1"
-requires = ["player.state.gait"]
+requires = ["player.state.gait", "game.flags.text"]
 runtime = "js"
 entry = "src/main.ts"
 permissions = ["ui.hud", "state.read", "state.write", "storage", "actors.read", "actors.animate", "audio", "input.write", "items.read"]
 multiplayer = "all"
 license = "MIT"
-sourceCode = "https://github.com/VCDev-Mod/rmx-estamina-releases"
+sourceCode = "https://github.com/VCDev-Mod/rmx-estamina"
 longDescription = "DESCRIPTION.md"
 
 [game]
@@ -88,6 +89,26 @@ help = "When enabled, the stamina boost activates while the required equipment i
 default = true
 
 [[settings]]
+id = "poe_boost_seconds"
+type = "number"
+label = "Boost: Poe Duration (s)"
+help = "Stamina immunity duration after consuming a normal Poe and regaining control."
+default = 10
+min = 0
+max = 120
+step = 1
+
+[[settings]]
+id = "big_poe_boost_seconds"
+type = "number"
+label = "Boost: Big Poe Duration (s)"
+help = "Stamina immunity duration after consuming a Big Poe and regaining control."
+default = 30
+min = 0
+max = 120
+step = 1
+
+[[settings]]
 id = "boost_color_custom"
 type = "toggle"
 label = "Appearance: Use Custom Boost Color"
@@ -109,11 +130,36 @@ help = "Violent, Defensive, Balanced (default) or Custom. Choosing a preset load
 options = ["Violent", "Defensive", "Balanced", "Custom"]
 default = 2
 
+
+[[settings]]
+id = "tunic_preset_goron"
+type = "choice"
+label = "Gear: Goron Tunic Preset"
+help = "Balance preset to apply when the Goron Tunic is detected. Off leaves the current balance unchanged. Default: Violent."
+options = ["Off", "Violent", "Defensive", "Balanced"]
+default = 1
+
+[[settings]]
+id = "tunic_preset_zora"
+type = "choice"
+label = "Gear: Zora Tunic Preset"
+help = "Balance preset to apply when the Zora Tunic is detected. Off leaves the current balance unchanged. Default: Defensive."
+options = ["Off", "Violent", "Defensive", "Balanced"]
+default = 2
+
+[[settings]]
+id = "tunic_preset_hero"
+type = "choice"
+label = "Gear: Hero / Kokiri Tunic Preset"
+help = "Balance preset to apply when the Hero/Kokiri Tunic is detected. Off leaves the current balance unchanged. Default: Balanced."
+options = ["Off", "Violent", "Defensive", "Balanced"]
+default = 3
+
 [[settings]]
 id = "regen_seconds"
 type = "number"
 label = "Regen: Seconds to Fill"
-help = "Time for the bar to regenerate from zero to full. 6 = 16 segments in 6 s."
+help = "Base time for the bar to regenerate from zero to full. Gold Skulltulas 61–85 add 0.15 stamina segments per second each."
 default = 6
 min = 1
 max = 30
@@ -123,7 +169,7 @@ step = 0.5
 id = "regen_delay"
 type = "number"
 label = "Regen: Delay (s)"
-help = "Seconds without spending stamina before the bar starts to regenerate."
+help = "Base delay before regeneration after spending stamina. Every successful held shield block also enforces this delay, even when the block charge is skipped by the action cooldown or sprint ends. Gold Skulltulas 86–100 reduce this delay by 0.07 s each (minimum 0 s)."
 default = 1.5
 min = 0
 max = 5
@@ -133,7 +179,7 @@ step = 0.1
 id = "cooldown"
 type = "number"
 label = "Cooldown per Action (s)"
-help = "Dodge, jump, block and charge only spend again after this time. Attack spends on every hit."
+help = "Base interval before the same action can spend again. Attack spends on every hit."
 default = 1.2
 min = 0
 max = 5
@@ -142,8 +188,8 @@ step = 0.1
 [[settings]]
 id = "cost_dodge"
 type = "number"
-label = "Cost: Dodge"
-help = "Roll, backflip and side step (segments)."
+label = "Cost: Roll / Dodge"
+help = "Roll, backflip and side step (segments). Only charged while an Enemy_* actor is within Enemy Proximity Range."
 default = 2
 min = 0
 max = 16
@@ -173,7 +219,7 @@ step = 1
 id = "cost_block"
 type = "number"
 label = "Cost: Block"
-help = "Blocking a hit (segments). Holding the guard costs nothing."
+help = "Segments spent per blocked hit. When the next block can empty the bar, native GuardFailHit / VoiceGuardHit requests are replaced with GuardBreak / VoiceGuardBreak."
 default = 2
 min = 0
 max = 16
@@ -208,6 +254,27 @@ default = 1
 min = 0
 max = 16
 step = 0.5
+
+
+[[settings]]
+id = "cost_ranged_shot"
+type = "number"
+label = "Cost: Bow / Slingshot per Shot"
+help = "Segments charged once when an arrow or seed is fired. Applies to both the bow and slingshot."
+default = 1
+min = 0
+max = 16
+step = 0.1
+
+[[settings]]
+id = "cost_ranged_hold"
+type = "number"
+label = "Cost: Bow / Slingshot per Second"
+help = "Segments drained per second while holding a drawn bow or slingshot, after the existing 0.6 s grace period. Applies to both weapons."
+default = 1
+min = 0
+max = 16
+step = 0.1
 
 [[settings]]
 id = "cost_boomerang"
@@ -283,8 +350,8 @@ step = 0.5
 id = "cost_hylian_guard"
 type = "number"
 label = "Cost: Hylian Shield Block"
-help = "Segments spent per block with the Hylian Shield (crouched guard). The common block keeps its own cost."
-default = 1
+help = "Segments spent per crouched block with the Hylian Shield. The global 4/3 stamina-cost increase applies only while Link is a child; adult Link has no Hylian Shield cost penalty."
+default = 0
 min = 0
 max = 16
 step = 1
@@ -303,7 +370,7 @@ step = 1
 id = "sprint_cost_enabled"
 type = "toggle"
 label = "Cost: Sprint"
-help = "When on, sprint spends stamina per second only while an Enemy_* actor is within Sprint: Enemy Range. A detected roll adds a 0.5 s delay; direct Longshot Sprint (L3) charges immediately. Off by default."
+help = "When on, sprint spends stamina per second only while an Enemy_* actor is within Enemy Proximity Range. A detected roll adds a 0.5 s delay; direct Longshot Sprint (L3) charges immediately. Off by default."
 default = false
 
 [[settings]]
@@ -319,19 +386,9 @@ step = 0.5
 [[settings]]
 id = "sprint_enemy_range"
 type = "number"
-label = "Sprint: Enemy Range (m)"
-help = "Sprint only spends stamina when an Enemy_* actor is within this distance of Link (metres)."
+label = "Enemy Proximity Range (m)"
+help = "Sprint, rolls and dodges only spend stamina when an Enemy_* actor is within this distance of Link (metres)."
 default = 8
 min = 1
 max = 40
 step = 1
-
-
-
-
-[[settings]]
-id = "diagnostics_enabled"
-type = "toggle"
-label = "Diagnóstico: HUD e log de eventos"
-help = "Exibe estado de Link, velocidade estimada, inventário de arco/estilingue e custos de estamina. As consultas e os registros são limitados para reduzir o impacto no desempenho."
-default = true

@@ -1,17 +1,29 @@
 // Core stamina logic. Units are segments (16 = the width of the large magic meter).
 // Tunable values live in `cfg`; main.ts fills them from the mod settings (F1).
 
-
 export const SEGMENTS_MAX = 16;
 const SEGMENTS_BASE = 8;        // starting capacity (no Gold Skulltulas)
-const SKULL_MAX = 100;          // Gold Skulltulas needed to reach SEGMENTS_MAX
+const CAPACITY_SKULL_MAX = 50;  // Gold Skulltulas needed to reach SEGMENTS_MAX
+const SKULL_MAX = 100;          // total count used by the post-capacity upgrades
+
+// Post-capacity Gold Skulltula upgrades, in reward order after Skulltula 50:
+// 51–60: remove the analog movement restriction during exhaustion.
+// 61–85: increase stamina regeneration speed.
+// 86–100: reduce the delay before stamina regeneration starts.
+const REGEN_UPGRADE_START = 60;
+const REGEN_UPGRADE_COUNT = 25;
+const REGEN_SPEED_PER_SKULL = 0.15; // additional stamina segments per second
+const REGEN_DELAY_UPGRADE_START = 85;
+const REGEN_DELAY_UPGRADE_COUNT = 15;
+const REGEN_DELAY_REDUCTION_PER_SKULL = 0.07; // seconds
 
 // A "Charge" with no hit following it only counts as a real charge after this time.
 // A short Charge right before a hit is just a stance, not a real charge.
 const CHARGE_CONFIRM = 0.6;
 
-// Poe in a bottle: stamina does not drop for this long (seconds).
+// Poe in a bottle: independent normal and Big Poe stamina-immunity durations.
 export const POE_SECONDS = 10;
+export const BIG_POE_SECONDS = 30;
 
 type Action = "dodge" | "attack" | "jump" | "block" | "jumpAttack" | "charge" | "chargeHold";
 
@@ -36,31 +48,21 @@ export const cfg: Config = {
   cost: { dodge: 2, attack: 2, jump: 2, block: 2, jumpAttack: 3, charge: 4, chargeHold: 1 },
 };
 
-export interface StaminaTraceEvent {
-  kind: "spend" | "regen" | "hold-start" | "hold-stop" | "exhausted" | "recovered";
-  reason: string;
-  amount: number;
-  current: number;
-  capacity: number;
-  clock: number;
-}
-type StaminaTraceListener = (event: StaminaTraceEvent) => void;
-let staminaTraceListener: StaminaTraceListener | null = null;
-export function setStaminaTraceListener(listener: StaminaTraceListener | null): void {
-  staminaTraceListener = listener;
-}
-function emitTrace(st: StaminaState, kind: StaminaTraceEvent["kind"], reason: string, amount = 0): void {
-  if (!staminaTraceListener) return;
-  try { staminaTraceListener({ kind, reason, amount, current: st.current, capacity: st.capacity, clock: st.clock }); }
-  catch (_e) { /* Diagnostics must never interfere with stamina gameplay. */ }
+let actionCostMultiplier = 1;
+
+// Shield modifiers are exclusive: Mirror Shield costs 2/3; Hylian Shield costs 4/3.
+export function setActionCostMultiplier(multiplier: number): void {
+  actionCostMultiplier = Number.isFinite(multiplier) && multiplier > 0 ? multiplier : 1;
 }
 
 export interface StaminaState {
   current: number;       // current segments (fractional)
   boost: boolean;        // infinite stamina while the Agony Stone is equipped
   capacity: number;      // current maximum segments
+  skulltulas: number;     // current Gold Skulltula count (0–100), including post-capacity upgrades
   jumpPaid: number;      // how much of the jump can still be refunded (for the jump attack)
   idle: number;          // seconds since the last action that spent stamina
+  lastShieldBlockAt: number; // clock time of the latest real shield block
   clock: number;         // accumulated time (for the cooldown)
   lastAction: Action | null;   // last charged action
   lastChargeAt: number;        // clock time when the last action was charged
@@ -70,9 +72,9 @@ export interface StaminaState {
   redness: number;             // 0 = yellow, 1 = red: smooth transition when emptying and filling
   holding: boolean;            // confirmed charge and button still held
   holdSource: "charge" | "external" | null;
-  holdReason: string | null;
   poe: number;                 // seconds left on the Poe timer (0 = off)
   holdWait: number;            // seconds left before the hold starts costing
+  externalHoldCostPerSecond: number; // custom external hold drain rate
   lastDodgeAt: number;         // clock time of the last charged dodge
 }
 
@@ -90,22 +92,39 @@ const REDNESS_TIME = 0.3;
 
 export function newState(): StaminaState {
   return {
-    current: SEGMENTS_BASE, capacity: SEGMENTS_BASE, boost: false, jumpPaid: 0, idle: 0,
+    current: SEGMENTS_BASE, capacity: SEGMENTS_BASE, skulltulas: 0, boost: false, jumpPaid: 0, idle: 0,
+    lastShieldBlockAt: -Infinity,
     clock: 0, lastAction: null, lastChargeAt: -Infinity, chargeStart: null,
-    locked: false, blink: 0, redness: 0, holding: false, holdSource: null, holdReason: null, holdWait: 0, poe: 0, lastDodgeAt: -Infinity,
+    locked: false, blink: 0, redness: 0, holding: false, holdSource: null, holdWait: 0,
+    externalHoldCostPerSecond: 0, poe: 0, lastDodgeAt: -Infinity,
   };
 }
 
-// Capacity grows linearly with Gold Skulltulas: 8 at 0, 16 at 100.
+// Capacity grows linearly from 8 to 16 segments over the first 50 Skulltulas.
 function capacityFor(skulltulas: number): number {
-  const s = Math.max(0, Math.min(SKULL_MAX, skulltulas));
-  return SEGMENTS_BASE + ((SEGMENTS_MAX - SEGMENTS_BASE) * s) / SKULL_MAX;
+  const s = Math.max(0, Math.min(CAPACITY_SKULL_MAX, skulltulas));
+  return SEGMENTS_BASE + ((SEGMENTS_MAX - SEGMENTS_BASE) * s) / CAPACITY_SKULL_MAX;
 }
 
 export function setSkulltulas(st: StaminaState, skulltulas: number): void {
-  st.capacity = capacityFor(skulltulas);
+  st.skulltulas = Number.isFinite(skulltulas)
+    ? Math.max(0, Math.min(SKULL_MAX, Math.floor(skulltulas)))
+    : 0;
+  st.capacity = capacityFor(st.skulltulas);
   if (st.boost) st.current = st.capacity;
   else if (st.current > st.capacity) st.current = st.capacity;
+}
+
+// The remaining Skulltulas improve recovery instead of increasing the bar's capacity.
+// These modifiers are layered on top of the F1/preset base values, so player tuning is preserved.
+function regenerationPerSecond(st: StaminaState): number {
+  const upgrades = Math.max(0, Math.min(REGEN_UPGRADE_COUNT, st.skulltulas - REGEN_UPGRADE_START));
+  return SEGMENTS_MAX / Math.max(0.1, cfg.regenSeconds) + upgrades * REGEN_SPEED_PER_SKULL;
+}
+
+function effectiveRegenDelay(st: StaminaState): number {
+  const upgrades = Math.max(0, Math.min(REGEN_DELAY_UPGRADE_COUNT, st.skulltulas - REGEN_DELAY_UPGRADE_START));
+  return Math.max(0, cfg.regenDelay - upgrades * REGEN_DELAY_REDUCTION_PER_SKULL);
 }
 
 // Turns the boost on/off without leaving exhaustion or the Poe timer stuck between states.
@@ -118,57 +137,73 @@ export function setBoost(st: StaminaState, enabled: boolean): void {
   st.poe = 0;
   st.jumpPaid = 0;
   st.idle = 0;
-  if (st.holding) emitTrace(st, "hold-stop", st.holdReason ?? "boost", 0);
+  st.lastShieldBlockAt = -Infinity;
   st.holding = false;
   st.holdSource = null;
-  st.holdReason = null;
   st.holdWait = 0;
+  st.externalHoldCostPerSecond = 0;
   st.chargeStart = null;
 }
 
-function spend(st: StaminaState, amount: number, reason = "action"): void {
+function spend(st: StaminaState, amount: number): void {
   if (st.boost || st.poe > 0) return;
   const previous = st.current;
-  st.current = Math.max(0, st.current - amount);
+  const effectiveAmount = amount * actionCostMultiplier;
+  st.current = Math.max(0, st.current - effectiveAmount);
   // Only restarts the delay when stamina was really lost. Holding an action while the bar
   // is already empty must not restart the recovery clock every frame.
   if (st.current < previous) {
     st.idle = 0;
-    emitTrace(st, "spend", reason, previous - st.current);
   }
   if (st.current <= 0 && !st.locked) {
     st.locked = true;
-    emitTrace(st, "exhausted", reason, 0);
   }
 }
 
 // Direct charge for actions identified by animation (bow, boomerang, Hookshot and Lift).
 // Keeps the same boost/Poe, exhaustion and regeneration rules as the internal charge.
-export function spendSegments(st: StaminaState, amount: number, reason = "script-action"): void {
+export function spendSegments(st: StaminaState, amount: number): void {
   if (!Number.isFinite(amount) || amount <= 0) return;
-  spend(st, amount, reason);
+  spend(st, amount);
 }
 
+/**
+ * Restarts the regeneration wait after a real shield block, including a repeated
+ * block whose stamina charge is skipped by the per-action cooldown.
+ * This does not spend stamina or change the action cooldown.
+ * Records a separate deadline so special paths (such as sprint ending) cannot
+ * bypass the shield wait by fast-forwarding the general idle counter.
+ * Returns the effective delay after Gold Skulltula upgrades, or null during boosts.
+ */
+export function resetRegenDelay(st: StaminaState): number | null {
+  if (st.boost || st.poe > 0) return null;
+  st.idle = 0;
+  st.lastShieldBlockAt = st.clock;
+  return effectiveRegenDelay(st);
+}
 
 // Starts a continuous drain using exactly the same tick as the sword charge.
 // initialCost is charged once; holdWait controls any delay before the per-second cost.
-export function startExternalHold(st: StaminaState, initialCost: number, holdWait = 0, reason = "external"): void {
+export function startExternalHold(
+  st: StaminaState,
+  initialCost: number,
+  holdWait = 0,
+  perSecondCost = cfg.cost.chargeHold
+): void {
   if (st.boost || st.poe > 0) return;
-  if (initialCost > 0) spend(st, initialCost, `${reason}:initial`);
+  if (initialCost > 0) spend(st, initialCost);
   st.holding = true;
   st.holdSource = "external";
-  st.holdReason = reason;
   st.holdWait = Math.max(0, holdWait);
-  emitTrace(st, "hold-start", reason, st.holdWait);
+  st.externalHoldCostPerSecond = Number.isFinite(perSecondCost) ? Math.max(0, perSecondCost) : cfg.cost.chargeHold;
 }
 
 export function stopExternalHold(st: StaminaState): void {
   if (st.holdSource !== "external") return;
-  emitTrace(st, "hold-stop", st.holdReason ?? "external", 0);
   st.holding = false;
   st.holdSource = null;
-  st.holdReason = null;
   st.holdWait = 0;
+  st.externalHoldCostPerSecond = 0;
 }
 
 // Called every frame with the elapsed time. Regenerates after the delay.
@@ -182,7 +217,7 @@ export function tick(st: StaminaState, dt: number): void {
     st.poe = 0;
     st.holding = false;
     st.holdSource = null;
-    st.holdReason = null;
+    st.externalHoldCostPerSecond = 0;
     st.chargeStart = null;
     return;
   }
@@ -196,9 +231,7 @@ export function tick(st: StaminaState, dt: number): void {
     st.chargeStart = null;
     st.holding = true;
     st.holdSource = "charge";
-    st.holdReason = "sword-charge";
     st.holdWait = HOLD_DELAY;
-    emitTrace(st, "hold-start", "sword-charge", st.holdWait);
     charge(st, "charge");
   }
   if (st.holding) {
@@ -211,21 +244,22 @@ export function tick(st: StaminaState, dt: number): void {
       holdDt = st.holdSource === "external" ? Math.max(0, dt - waitConsumed) : 0;
     }
     if (holdDt > 0) {
-      const reason = st.holdSource === "external" ? `hold:${st.holdReason ?? "external"}` : "hold:sword-charge";
-      spend(st, (cfg.cost.chargeHold * holdDt) / HOLD_INTERVAL, reason);
+          const perSecondCost = st.holdSource === "external" ? st.externalHoldCostPerSecond : cfg.cost.chargeHold;
+      spend(st, (perSecondCost * holdDt) / HOLD_INTERVAL);
     }
   }
+  // A real shield block imposes its own deadline. Keep it separate from idle:
+  // sprint ending may fast-forward idle to preserve its legacy instant-recovery rule.
+  const regenDelay = effectiveRegenDelay(st);
+  const shieldBlockDelayComplete = st.clock - st.lastShieldBlockAt >= regenDelay;
   // While any button/action keeps a hold active, regeneration does not start,
   // including during the initial delay of the bow/slingshot or the sword.
-  if (!st.holding && st.idle >= cfg.regenDelay && st.current < st.capacity) {
-    const perSecond = SEGMENTS_MAX / Math.max(0.1, cfg.regenSeconds);
-    const beforeRegen = st.current;
+  if (!st.holding && st.idle >= regenDelay && shieldBlockDelayComplete && st.current < st.capacity) {
+    const perSecond = regenerationPerSecond(st);
     st.current = Math.min(st.capacity, st.current + perSecond * dt);
-    if (st.current > beforeRegen) emitTrace(st, "regen", "regeneration", st.current - beforeRegen);
   }
   if (st.locked && st.current >= st.capacity) {
     st.locked = false;
-    emitTrace(st, "recovered", "bar-full", 0);
   }
 
 }
@@ -239,7 +273,7 @@ function charge(st: StaminaState, action: Action): boolean {
   if (repeat && st.clock - st.lastChargeAt < cfg.cooldown) {
     return false;
   }
-  spend(st, cfg.cost[action], `action:${action}`);
+  spend(st, cfg.cost[action]);
   st.lastAction = action;
   st.lastChargeAt = st.clock;
   if (action === "dodge") st.lastDodgeAt = st.clock;
@@ -253,8 +287,8 @@ function dodgeCharge(st: StaminaState): void {
 }
 
 // New dodge seen through the animation (SideStep repeated without a behaviour change).
-export function dodgeAgain(st: StaminaState): void {
-  if (st.boost || (st.locked && st.poe <= 0)) return;
+export function dodgeAgain(st: StaminaState, allowStaminaCharge = true): void {
+  if (!allowStaminaCharge || st.boost || (st.locked && st.poe <= 0)) return;
   dodgeCharge(st);
 }
 
@@ -267,11 +301,10 @@ export function setPerHitWeapon(value: boolean): void {
 
 // Called when Link enters a behaviour.
 // Behaviours that are not actions (waiting, walking, etc.) do not change the last charged action.
-export function onEnter(st: StaminaState, behaviour: string): void {
+export function onEnter(st: StaminaState, behaviour: string, allowDodgeCharge = true): void {
   if (st.boost) { st.current = st.capacity; return; }
   if (behaviour !== "Charge" && st.holdSource === "charge") {
-    emitTrace(st, "hold-stop", st.holdReason ?? "sword-charge", 0);
-    st.holding = false; st.holdSource = null; st.holdReason = null; st.holdWait = 0;
+    st.holding = false; st.holdSource = null; st.holdWait = 0;
   }   // ends only the sword charge; external charges have their own cycle
   if (st.locked && st.poe <= 0 && ACTIONS.has(behaviour)) {
     return;
@@ -285,7 +318,7 @@ export function onEnter(st: StaminaState, behaviour: string): void {
     case "BackFlip":
     case "SideStep":
       st.chargeStart = null;
-      dodgeCharge(st);
+      if (allowDodgeCharge) dodgeCharge(st);
       break;
     case "BasicAttack":
       // A hit that comes right after Charge is a single hit: only the attack is charged.
@@ -295,7 +328,7 @@ export function onEnter(st: StaminaState, behaviour: string): void {
       break;
     case "Jump":
       st.chargeStart = null;
-      if (charge(st, "jump")) st.jumpPaid = cfg.cost.jump;
+      if (charge(st, "jump")) st.jumpPaid = cfg.cost.jump * actionCostMultiplier;
       break;
     case "JumpAttack":
       // the jump was already paid: refund it and charge the jump attack
@@ -315,7 +348,7 @@ export function onEnter(st: StaminaState, behaviour: string): void {
 }
 
 // Starts the Poe timer (restarts it if already running).
-export function startPoe(st: StaminaState): void {
+export function startPoe(st: StaminaState, durationSeconds: number = POE_SECONDS): void {
   if (st.boost) return;
-  st.poe = POE_SECONDS;
+  st.poe = Number.isFinite(durationSeconds) ? Math.max(0, durationSeconds) : POE_SECONDS;
 }

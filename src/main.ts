@@ -2,7 +2,7 @@
 // Without it, the mod does not fail to load: it uses the fixed position from before.
 import * as ui from "longshot/ui";
 import type { Draw } from "longshot/ui";
-const { h, mount, Box, Canvas, createCanvas, useFrame, useGame, Hud, Text } = ui;
+const { h, mount, Box, Canvas, createCanvas, useFrame, useGame } = ui;
 type Pt = { x: number; y: number };
 const dpadIconAnchor: ((element: string) => Pt | null) | undefined =
   typeof (ui as { dpadIconAnchor?: unknown }).dpadIconAnchor === "function"
@@ -15,26 +15,30 @@ const screenFn: (() => Screen | null) | undefined =
     ? ((ui as unknown) as { screen: () => Screen | null }).screen
     : undefined;
 
-import { state as gameState } from "longshot/game";
+import { state as gameState, flags } from "longshot/game";
 import { state as playerState } from "longshot/player";
 
 type PlayerSnapshot = ReturnType<typeof playerState>;
-import { list, info, animation, animSlots, removed as actorRemoved, died as actorDied, setAnimationRules, play as playAnim } from "longshot/actors";
+import { list, info, animation, animSlots, removed as actorRemoved, died as actorDied, guarded, setAnimationRules, play as playAnim } from "longshot/actors";
 import { profile } from "longshot/storage";
 import { load, play } from "longshot/audio";
 import { pad, press } from "longshot/input";
-import log from "longshot/log";
 import items from "longshot/items";
+import * as itemsModule from "longshot/items";
 import { every } from "longshot/time";
 import { rewards, remove } from "longshot/rules";
 import settings, { changed } from "longshot/settings";
-import { newState, onEnter, dodgeAgain, setSkulltulas, setBoost, tick, cfg, pulse, startPoe, POE_SECONDS, SEGMENTS_MAX, type StaminaState, type StaminaTraceEvent, setStaminaTraceListener, spendSegments, startExternalHold, stopExternalHold, HOLD_DELAY, setPerHitWeapon } from "./stamina";
+import { newState, onEnter, dodgeAgain, setSkulltulas, setBoost, tick, cfg, pulse, startPoe, POE_SECONDS, BIG_POE_SECONDS, SEGMENTS_MAX, type StaminaState, spendSegments, startExternalHold, stopExternalHold, HOLD_DELAY, setPerHitWeapon, setActionCostMultiplier, resetRegenDelay } from "./stamina";
 import { RangedTracker, BOW_SETS, type RangedEvent, type RangedAmmoSnapshot, type RangedWeapon } from "./ranged";
 
 // 16-segment bar with the width of the large magic meter (384 units: 24 per segment).
 const SEG_W = 24;
 const BAR_W = SEG_W * SEGMENTS_MAX;
 const BAR_H = 17;   // roughly the same thickness as the magic bar
+// Extra transparent canvas area for the doubled external halo and permanent outer outline.
+const GLOW_PAD = BAR_H;
+const CANVAS_W = BAR_W + GLOW_PAD * 2;
+const CANVAS_H = BAR_H + GLOW_PAD * 2;
 
 // Base position of the bar on the HUD.
 const OFFSET_X = -10;
@@ -53,18 +57,27 @@ function anchorEq(a: Pt | null, b: Pt | null): boolean {
 // screen when it would leave it (as the HUD does). vw: screen width in virtual pixels, if known.
 function placeBar(up: Pt, vw: number | null): Pt {
   let x = up.x - BAR_W / 2;
-  if (vw !== null) x = Math.max(0, Math.min(vw - BAR_W, x));
-  return { x, y: up.y - ICON_HALF - BAR_GAP - BAR_H };
+  if (vw !== null) x = Math.max(GLOW_PAD, Math.min(vw - BAR_W - GLOW_PAD, x));
+  const y = Math.max(GLOW_PAD, up.y - ICON_HALF - BAR_GAP - BAR_H);
+  return { x, y };
 }
 
 // Bar colours: normal yellow; red pulsing between the dark and light shade when empty.
 const COLOR_RED_LIGHT = "#d01f1f";
 const COLOR_RED_DARK = "#6a0d0d";
 
-// Analog stick range during exhaustion recovery: 30% with the bar empty, rising as
-// stamina fills and reaching 100% when the bar is full (the lock ends). Only applies while locked.
+// Analog stick limit during exhaustion recovery. The movement upgrade is the
+// first post-capacity reward: Skulltulas 51–60 raise the empty-bar minimum
+// from 30% to 100%, adding 7 percentage points per Skulltula.
 const WALK_MIN = 0.30;
 const WALK_MAX = 1.0;
+const WALK_UPGRADE_START = 50;
+const WALK_UPGRADE_COUNT = 10;
+
+function exhaustionWalkMin(skulltulas: number): number {
+  const upgrades = Math.max(0, Math.min(WALK_UPGRADE_COUNT, skulltulas - WALK_UPGRADE_START));
+  return WALK_MIN + ((WALK_MAX - WALK_MIN) * upgrades) / WALK_UPGRADE_COUNT;
+}
 
 // Linear mix of two "#rrggbb" colours (t from 0 to 1).
 function mixHex(a: string, b: string, t: number): string {
@@ -78,20 +91,30 @@ const FATIGUE_STILL = 2.0;
 const FATIGUE_ANIM = "VoiceWaitCritical";
 const FATIGUE_REPLAY = 0.5; // seconds between reapplications, while the voice slot is empty
 
-// Action buttons blocked while the bar is empty: A, B, X, Y, R and ZR.
-// (Assumed default mapping; the analog stick stays free.)
-const BLOCKED_BUTTONS = ["a", "b", "x", "y", "r", "zr"] as const;
-// Action buttons blocked during exhaustion; the analog stick stays limited by stamina.
+// Action buttons and Longshot Sprint (LS/L3) blocked while the bar is empty.
+// The left-stick axes remain available for normal movement.
+const BLOCKED_BUTTONS = ["a", "b", "x", "y", "r", "zr", "ls"] as const;
 const prevPressed: Record<string, boolean> = {};
 let denyClock = -Infinity;          // clock time of the last blocked attempt
 const DENY_TIME = 0.6;              // seconds of fast blinking after a blocked attempt
 const FAST_HALF = 0.1;              // half cycle of the fast blink (5 Hz)
 const SLOW_HALF = 0.6;              // half cycle of the slow blink (1.2 s cycle)
 const WARN_SEGMENTS = 3;            // warning when reaching 3 segments (1 basic action left)
-// Poe in a bottle: body animation shown when consuming it (DemoOutBottleBigPoe).
+// Poe in a bottle: detect the consumed bottle item as the game may share the use animation.
 const POE_ANIM = "DemoOutBottleBigPoe";
+type PoeKind = "normal" | "big";
+const POE_BOTTLE_SLOTS = ["A", "B", "C", "D"] as const;
+const POE_BOTTLE_POLL_SECONDS = 0.1;
+const POE_BOTTLE_MATCH_SECONDS = 5.0;
+let poeBottlePollRemaining = 0;
+let previousPoeBottleContents: (string | null)[] | null = null;
+let lastConsumedPoeKind: PoeKind | null = null;
+let lastConsumedPoeAt = -Infinity;
 let poeWaiting = false;             // consumption seen; the timer only starts once Link has control
 let poeCtrl = 0;                    // consecutive seconds with control (play, Wait or Walk mode)
+let poeBoostSeconds = POE_SECONDS;
+let bigPoeBoostSeconds = BIG_POE_SECONDS;
+let poeTotalSeconds = POE_SECONDS;
 // The Agony Stone actor varies with Link's age.
 const AGONY_ACTOR_FILES = ["Armor_Child_AgonyStone", "Armor_Adult_AgonyStone"] as const;
 function equippedAgonyActorFile(): string | null {
@@ -103,6 +126,24 @@ function equippedAgonyActorFile(): string | null {
 }
 const AGONY_POLL_SECONDS = 1.0;
 let agonyPollRemaining = 0;
+// Equipment text flags expose the selected row; equipmentWorn distinguishes assigned
+// boots from Iron Boots that are actually being worn.
+const HYLIAN_SHIELD_EQUIPMENT = "Weapon_Shield_Hylian";
+const MIRROR_SHIELD_EQUIPMENT = "Weapon_Shield_Mirror";
+const IRON_BOOTS_EQUIPMENT = "Armor_Adult_HeavyBoot";
+const SHIELD_EQUIPMENT_POLL_SECONDS = 0.25;
+const IRON_BOOTS_DRAIN_PER_SECOND = 0.2;
+const IRON_BOOTS_MOVE_MIN = 0.05;
+let shieldEquipmentPollRemaining = 0;
+let hylianShieldEquipped = false;
+let linkIsChild = false;
+let mirrorShieldEquipped = false;
+let ironBootsEquipped = false;
+type AutoTunic = "goron" | "zora" | "hero";
+let activeAutoTunic: AutoTunic | null = null;
+let lastAutoTunicRow: string | null = null;
+let lastAutoTunicAge = "";
+let previousIronBootPosition: { x: number; z: number } | null = null;
 let agonyBoostEnabled = true;
 const POE_CONTROL_HOLD = 0.5;      // control must last this long before the timer starts
 let poeWas = 0;                     // timer in the previous frame (for the end sound)
@@ -123,189 +164,43 @@ const rangedBow = new RangedTracker(BOW_SETS);
 let rangedAmmoPollRemaining = 0;
 let rangedCancelRequested = false;
 let rangedCancelButtonWasPressed = false;
-let diagnosticLastRangedAnimationSignature = "";
 
-// Diagnostic polling is opt-in by setting, enabled by default in this test build.
-let diagnosticsEnabled = true;
-let diagnosticItemReadCount = 0;
-const diagnosticInventory: Record<string, number | null> = {};
-const DIAGNOSTIC_INVENTORY_ITEMS = [
-  ["slingshot", "Weapon_Range_SlingShot"], ["bow", "Weapon_Range_Bow"], ["bowItem", "Item_Range_Bow"],
-  ["seeds", "Item_DekuSeed"], ["arrowNormal", "Item_Arrow_Normal"], ["arrowFire", "Item_Arrow_Fire"],
-  ["arrowIce", "Item_Arrow_Ice"], ["arrowLight", "Item_Arrow_Light"], ["hookshot", "Item_Hookshot"],
-  ["longshot", "Item_Longshot"], ["boomerang", "Item_Boomerang"],
-] as const;
-function readHeldItem(itemId: string): number | null {
-  diagnosticItemReadCount += 1;
+function heldItemCount(itemId: string): number | null {
   try {
     const count = items.held(itemId as never);
     return typeof count === "number" && Number.isFinite(count) ? count : null;
   } catch (_e) { return null; }
 }
-function refreshDiagnosticInventory(): void {
-  if (!diagnosticsEnabled) return;
-  for (const [key, itemId] of DIAGNOSTIC_INVENTORY_ITEMS) diagnosticInventory[key] = readHeldItem(itemId);
-}
 function readRangedAmmo(weapon: RangedWeapon): RangedAmmoSnapshot {
-  if (weapon === "slingshot") {
-    const seeds = readHeldItem("Item_DekuSeed");
-    diagnosticInventory.seeds = seeds;
-    return { slingshot: seeds, bow: null };
-  }
-  const normal = readHeldItem("Item_Arrow_Normal"), fire = readHeldItem("Item_Arrow_Fire");
-  const ice = readHeldItem("Item_Arrow_Ice"), light = readHeldItem("Item_Arrow_Light");
-  diagnosticInventory.arrowNormal = normal; diagnosticInventory.arrowFire = fire;
-  diagnosticInventory.arrowIce = ice; diagnosticInventory.arrowLight = light;
-  const counts = [normal, fire, ice, light].filter((v): v is number => v !== null);
+  if (weapon === "slingshot") return { slingshot: heldItemCount("Item_DekuSeed"), bow: null };
+  const counts = [heldItemCount("Item_Arrow_Normal"), heldItemCount("Item_Arrow_Fire"), heldItemCount("Item_Arrow_Ice"), heldItemCount("Item_Arrow_Light")].filter((v): v is number => v !== null);
   return { slingshot: null, bow: counts.length ? counts.reduce((sum, v) => sum + v, 0) : null };
 }
-function rangedWeaponFromAnimations(names: readonly string[]): RangedWeapon | null {
+let rangedWeaponPollRemaining = 0;
+let rangedWeaponInventory: { slingshot: number | null; bow: number | null } | null = null;
+function rangedWeaponFromAnimations(names: readonly string[], dt: number): RangedWeapon | null {
   if (names.some((name) => /slingshot|slingShot/i.test(name))) return "slingshot";
-  const rangedAnimation = names.some((name) => BOW_SETS.bowCharge.includes(name) || BOW_SETS.shoot.includes(name));
-  if (!rangedAnimation) return null;
-  if (diagnosticInventory.slingshot === undefined) diagnosticInventory.slingshot = readHeldItem("Weapon_Range_SlingShot");
-  if (diagnosticInventory.bow === undefined) diagnosticInventory.bow = readHeldItem("Weapon_Range_Bow");
-  const sling = diagnosticInventory.slingshot;
-  const bow = diagnosticInventory.bow;
+  if (!names.some((name) => BOW_SETS.bowCharge.includes(name) || BOW_SETS.shoot.includes(name))) return null;
+  rangedWeaponPollRemaining = Math.max(0, rangedWeaponPollRemaining - dt);
+  if (rangedWeaponInventory === null || rangedWeaponPollRemaining <= 0) {
+    rangedWeaponInventory = { slingshot: heldItemCount("Weapon_Range_SlingShot"), bow: heldItemCount("Weapon_Range_Bow") };
+    rangedWeaponPollRemaining = 0.5;
+  }
+  const sling = rangedWeaponInventory.slingshot, bow = rangedWeaponInventory.bow;
   if (typeof sling === "number" && sling > 0 && !(typeof bow === "number" && bow > 0)) return "slingshot";
   if (typeof bow === "number" && bow > 0 && !(typeof sling === "number" && sling > 0)) return "bow";
   return "bow";
 }
-
-type DiagnosticEventLine = { clock: number; text: string };
-const diagnosticEvents: DiagnosticEventLine[] = [];
-const pendingContinuousSpend: Record<string, number> = {};
-let pendingRegen = 0, diagnosticLastRanged = "—";
-let diagnosticLastGait: string | null = null;
-let diagnosticMode = "?", diagnosticMap = "?", diagnosticAge = "?";
-let diagnosticBehaviour = "?", diagnosticBody = "?", diagnosticVoice = "?", diagnosticLife = "?", diagnosticPosition = "?";
-let diagnosticSpeed: { horizontal: number; vertical: number; total: number } | null = null;
-let diagnosticInventoryPollRemaining = 0, diagnosticUiPollRemaining = 0, diagnosticTraceFlushRemaining = 0;
-let diagnosticReadWindowSeconds = 0, diagnosticReadsPerSecond = 0, diagnosticHud: ReturnType<typeof mount> | null = null;
-let diagnosticWasEnabled: boolean | null = null;
-let diagnosticUiUnavailableLogged = false;
-let previousDiagnosticPosition: { x: number; y: number; z: number } | null = null;
-function addDiagnosticEvent(clock: number, text: string): void {
-  if (!diagnosticsEnabled) return;
-  diagnosticEvents.push({ clock, text });
-  if (diagnosticEvents.length > 10) diagnosticEvents.shift();
-  try { log.info(`[RMX-DIAG] t=${clock.toFixed(2)} ${text}`); } catch (_e) {}
-}
-function diagnosticReason(reason: string): string {
-  const labels: Record<string,string> = {
-    "ranged:slingshot:initial":"Estilingue: puxada inicial","ranged:bow:initial":"Arco: puxada inicial",
-    "action:dodge":"Desvio","action:attack":"Ataque","action:jump":"Pulo","action:block":"Defesa",
-    "action:jumpAttack":"Ataque pulando","action:charge":"Carga de espada","spin-attack":"Ataque giratório sem carga",
-    "climb":"Escalada","climb-jump":"Pulo na parede","hylian-shield-block":"Bloqueio com escudo Hylian",
-    "sprint":"Corrida","boomerang":"Bumerangue","hookshot":"Hookshot","lift-throw":"Arremesso de objeto",
-    "hammer-horizontal":"Martelo horizontal","hammer-vertical":"Martelo vertical","deku-stick-hit":"Golpe com Deku Stick",
-    "hold:ranged:slingshot":"Estilingue: custo contínuo","hold:ranged:bow":"Arco: custo contínuo",
-    "hold:sword-charge":"Espada: custo contínuo","regeneration":"Regeneração"
-  };
-  return labels[reason] ?? reason;
-}
-function onStaminaTrace(event: StaminaTraceEvent): void {
-  if (!diagnosticsEnabled) return;
-  if (event.kind === "spend" && (event.reason.startsWith("hold:") || event.reason === "sprint" || event.reason === "climb")) {
-    pendingContinuousSpend[event.reason] = (pendingContinuousSpend[event.reason] ?? 0) + event.amount;
-    return;
-  }
-  if (event.kind === "regen") { pendingRegen += event.amount; return; }
-  if (event.kind === "spend") addDiagnosticEvent(event.clock, `-${event.amount.toFixed(2)} segmento(s): ${diagnosticReason(event.reason)} (barra ${event.current.toFixed(2)}/${event.capacity.toFixed(2)})`);
-  else if (event.kind === "hold-start") addDiagnosticEvent(event.clock, `Início de custo contínuo: ${diagnosticReason(event.reason)}; atraso ${event.amount.toFixed(2)} s`);
-  else if (event.kind === "hold-stop") addDiagnosticEvent(event.clock, `Fim do custo contínuo: ${diagnosticReason(event.reason)}`);
-  else if (event.kind === "exhausted") addDiagnosticEvent(event.clock, "BARRA EXAUSTA: ações bloqueadas até recuperar totalmente");
-  else if (event.kind === "recovered") addDiagnosticEvent(event.clock, "RECUPERADA: barra cheia, bloqueio removido");
-}
-setStaminaTraceListener(onStaminaTrace);
-function flushDiagnosticAggregates(): void {
-  if (!diagnosticsEnabled) { pendingRegen = 0; for (const k of Object.keys(pendingContinuousSpend)) delete pendingContinuousSpend[k]; return; }
-  for (const k of Object.keys(pendingContinuousSpend)) {
-    const amount = pendingContinuousSpend[k];
-    if (amount > 0.005) addDiagnosticEvent(st.clock, `-${amount.toFixed(2)} segmento(s) em 1 s: ${diagnosticReason(k)}`);
-    delete pendingContinuousSpend[k];
-  }
-  if (pendingRegen > 0.005) addDiagnosticEvent(st.clock, `+${pendingRegen.toFixed(2)} segmento(s) em 1 s: regeneração`);
-  pendingRegen = 0;
-}
 function applyRangedEvent(st: StaminaState, ev: RangedEvent): void {
   switch (ev.type) {
-    case "hold-start":
-      diagnosticLastRanged = `Puxando ${ev.weapon === "bow" ? "arco" : "estilingue"}`;
-      startExternalHold(st, ev.chargeInitial ? 1 : 0, 0.6, `ranged:${ev.weapon}`);
-      return;
+    case "hold-start": startExternalHold(st, 0, 0.6, rangedHoldCostPerSecond); return;
     case "drain-stop": stopExternalHold(st); return;
-    case "shot":
-      if (ev.chargeRequired) spendSegments(st, 1, `ranged:${ev.weapon}:initial`);
-      diagnosticLastRanged = `Disparo ${ev.weapon === "bow" ? "arco" : "estilingue"} (${ev.signal}${ev.chargeRequired ? "; custo inicial" : "; puxada já cobrada"})`;
-      addDiagnosticEvent(st.clock, diagnosticLastRanged); return;
+    case "shot": spendSegments(st, rangedShotCost); return;
     case "hold-release":
-      diagnosticLastRanged = `Puxada encerrada pela animação (${ev.weapon === "bow" ? "arco" : "estilingue"})`;
-      addDiagnosticEvent(st.clock, diagnosticLastRanged); return;
-    case "stow":
-      diagnosticLastRanged = `Projétil guardado (${ev.weapon === "bow" ? "arco" : "estilingue"})`;
-      addDiagnosticEvent(st.clock, diagnosticLastRanged); return;
+    case "stow": return;
   }
 }
-function sampleDiagnosticSpeed(position: unknown, dt: number): void {
-  const p = position as {x?:unknown;y?:unknown;z?:unknown}|null;
-  if (!p || typeof p.x!=="number" || typeof p.y!=="number" || typeof p.z!=="number" ||
-      !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) {
-    previousDiagnosticPosition=null; diagnosticSpeed=null; diagnosticPosition="indisponível"; return;
-  }
-  diagnosticPosition=`${p.x.toFixed(2)}, ${p.y.toFixed(2)}, ${p.z.toFixed(2)}`;
-  if (previousDiagnosticPosition && dt>0 && dt<=0.25) {
-    const dx=p.x-previousDiagnosticPosition.x,dy=p.y-previousDiagnosticPosition.y,dz=p.z-previousDiagnosticPosition.z;
-    const horizontal=Math.hypot(dx,dz)/dt,vertical=dy/dt,total=Math.hypot(dx,dy,dz)/dt;
-    if (Number.isFinite(total) && total<=40) {
-      const a=Math.min(1,dt/0.25);
-      diagnosticSpeed=diagnosticSpeed?{
-        horizontal:diagnosticSpeed.horizontal+(horizontal-diagnosticSpeed.horizontal)*a,
-        vertical:diagnosticSpeed.vertical+(vertical-diagnosticSpeed.vertical)*a,
-        total:diagnosticSpeed.total+(total-diagnosticSpeed.total)*a
-      }:{horizontal,vertical,total};
-    } else diagnosticSpeed=null;
-  } else diagnosticSpeed=null;
-  previousDiagnosticPosition={x:p.x,y:p.y,z:p.z};
-}
-function itemCount(key:string):string {const n=diagnosticInventory[key];return typeof n==="number"?String(n):"?";}
-function diagnosticBarStatus(): string {
-  if(st.boost)return "BOOST DE EQUIPAMENTO (sem custo)";
-  if(st.poe>0)return `POE BOOST (${st.poe.toFixed(1)} s)`;
-  if(st.locked)return "EXAUSTA / BLOQUEADA ATÉ ENCHER";
-  if(st.holding && st.holdWait>0)return `CUSTO INICIAL / ESPERA ${st.holdWait.toFixed(2)} s`;
-  if(st.holding)return `CUSTO CONTÍNUO (${diagnosticReason(`hold:${st.holdReason??"external"}`)})`;
-  if(st.current<st.capacity && st.idle<cfg.regenDelay)return `AGUARDANDO REGENERAÇÃO (${Math.max(0,cfg.regenDelay-st.idle).toFixed(2)} s)`;
-  if(st.current<st.capacity)return "REGENERANDO";
-  return "CHEIA / OCIOSA";
-}
-function DiagnosticPanel(): unknown {
-  if(!diagnosticsEnabled)return null;
-  if (typeof Hud !== "function" || typeof Text !== "function") {
-    if (!diagnosticUiUnavailableLogged) {
-      diagnosticUiUnavailableLogged = true;
-      try { log.info("[RMX-DIAG] HUD de diagnóstico indisponível: Hud/Text ausentes"); } catch (_e) {}
-    }
-    return null;
-  }
-  const sp=diagnosticSpeed?`${diagnosticSpeed.horizontal.toFixed(2)} m/s H | ${diagnosticSpeed.vertical.toFixed(2)} V | ${diagnosticSpeed.total.toFixed(2)} 3D`:"indisponível";
-  const ev=diagnosticEvents.slice(-6).reverse();
-  return h(Hud,{region:"top-right",margin:24},
-      h(Text,{size:"large",color:"accent",outline:true},"RMX-STAMINA • DIAGNÓSTICO DE TESTE"),
-      h(Text,{size:"small",outline:true},`Link: ${diagnosticMode} | idade ${diagnosticAge} | mapa ${diagnosticMap}`),
-      h(Text,{size:"small",outline:true},`Estado: ${diagnosticBehaviour} / ${diagnosticBody} / ${diagnosticVoice}`),
-      h(Text,{size:"small",outline:true},`Vida: ${diagnosticLife} | Pos: ${diagnosticPosition}`),
-      h(Text,{size:"small",outline:true},`Velocidade estimada: ${sp}`),
-      h(Text,{size:"small",outline:true},`ESTAMINA: ${st.current.toFixed(2)} / ${st.capacity.toFixed(2)} | ${diagnosticBarStatus()}`),
-      h(Text,{size:"small",outline:true},`Hold: ${st.holding?"SIM":"NÃO"} | origem: ${st.holdSource??"—"} | delay: ${st.holdWait.toFixed(2)}s | ranged: ${diagnosticLastRanged}`),
-      h(Text,{size:"small",outline:true},`Armas: estilingue ${itemCount("slingshot")} | arco ${itemCount("bow")} (item ${itemCount("bowItem")})`),
-      h(Text,{size:"small",outline:true},`Munição: sementes ${itemCount("seeds")} | flechas N/F/G/L ${itemCount("arrowNormal")}/${itemCount("arrowFire")}/${itemCount("arrowIce")}/${itemCount("arrowLight")}`),
-      h(Text,{size:"small",outline:true},`Outros: Hookshot ${itemCount("hookshot")} | Longshot ${itemCount("longshot")} | Bumerangue ${itemCount("boomerang")} | Bombas ${itemCount("bomb")} | Bombchus ${itemCount("bombchu")}`),
-      h(Text,{size:"small",outline:true},`Consultas items.held: ~${diagnosticReadsPerSecond.toFixed(1)}/s | inventário 3s; munição ativa 0,5s`),
-      h(Text,{size:"small",color:"accent"},"Últimos eventos de estamina:"),
-      ...ev.map(e=>h(Text,{size:"small",outline:true},`t=${e.clock.toFixed(1)} ${e.text}`))
-  );
-}
+
 // Inventory item held in hand (bomb or Bombchu). Starts when the counter drops;
 // ends when it is put away (WeaponEquipOff + counter), thrown/placed, damage taken, or the bomb explodes.
 // Does not depend on LiftUp: holding it directly also drains 1/s after the 0.5 s delay.
@@ -325,7 +220,7 @@ function beginItemHold(st: StaminaState, item: HeldInventoryItem): void {
   if (item === "bomb") {
     heldBombActorKey = null;
   }
-  startExternalHold(st, 0, HOLD_DELAY, `item:${item}`)
+  startExternalHold(st, 0, HOLD_DELAY);
 }
 function endItemHold(st: StaminaState, item: HeldInventoryItem): void {
   if (!heldItemActive || heldItemKind !== item) return;
@@ -366,11 +261,13 @@ let inventoryPollRemaining = 0;
 // Configurable costs for the sub-items (segments).
 let boomerangCost = 2;
 let hookshotCost = 2;
+let rangedShotCost = 1;
+let rangedHoldCostPerSecond = 1;
 // Costs for climbing, the Hylian Shield, sprint and spin attacks (configurable in F1).
 let climbCostPerSecond = 1;
 let sprintCostEnabled = false;
 let sprintCostPerSecond = 1;
-let hylianGuardCost = 1;
+let hylianGuardCost = 0;
 let attackNoChargeCost = 3;
 // Sprint uses Longshot's real gait state; controller buttons are never read.
 // A recent roll delays the roll-to-sprint cost by 0.5 s; direct Longshot Sprint is immediate.
@@ -379,7 +276,7 @@ const SPRINT_KEEP = 4.7;
 const SPRINT_ROLL_WINDOW = 2.5;
 const SPRINT_ROLL_DELAY = 0.5;
 const SPRINT_ENEMY_POLL = 0.15;
-let sprintEnemyRange = 8;
+let enemyProximityRange = 8;
 let rollStartedAt = -Infinity;
 let sprintChargeAt = -Infinity;
 let enemyNear = false;
@@ -403,8 +300,8 @@ let hammerVerticalCost = 4;
 let hammerHorizontalCost = 3;
 // Current Bombchu count.
 let bombchuInventoryCount: number | null = null;
-// Dodge animations recognised by the stamina system.
-const DODGE_ANIMS = new Set(["SideStep", "BackFlip"]);
+// Roll and dodge animations recognised by the stamina system.
+const DODGE_ANIMS = new Set(["Rolling", "SideStep", "BackFlip"]);
 let inPlay = false;
 let wasLocked = false;
 let standIdle = 0;
@@ -426,6 +323,66 @@ function num(id: string, fallback: number): number {
 }
 function flag(id: string): boolean {
   return settings.get(id as never) === true;
+}
+function textFlag(id: string): string | null {
+  try {
+    const value = flags.text(id);
+    return typeof value === "string" ? value : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// BottleItem enum (Empty, Poe, BigPoe, etc.) identifies the consumed item before the boost timer starts.
+// so a shared bottle-use animation can still select the correct boost duration.
+function pollPoeBottleContents(dt: number): void {
+  poeBottlePollRemaining -= dt;
+  if (poeBottlePollRemaining > 0) return;
+  poeBottlePollRemaining = POE_BOTTLE_POLL_SECONDS;
+  const current = POE_BOTTLE_SLOTS.map((slot) =>
+    textFlag(`PlayerStatus.AssignableItem.BottleInfo.Bottle${slot}.BottleItem`)
+  );
+  if (previousPoeBottleContents !== null) {
+    for (let i = 0; i < current.length; i += 1) {
+      const before = previousPoeBottleContents[i];
+      const after = current[i];
+      const consumed: PoeKind | null = before === "BigPoe" && after === "Empty"
+        ? "big"
+        : before === "Poe" && after === "Empty" ? "normal" : null;
+      if (consumed !== null) {
+        lastConsumedPoeKind = consumed;
+        lastConsumedPoeAt = st.clock;
+        // Arm the same regain-control timer from the bottle transition itself;
+        // the animation hook below remains a fallback for builds without readable enums.
+        poeWaiting = true;
+        poeCtrl = 0;
+        break;
+      }
+    }
+  }
+  previousPoeBottleContents = current;
+  if (lastConsumedPoeKind !== null && st.clock - lastConsumedPoeAt > POE_BOTTLE_MATCH_SECONDS) {
+    lastConsumedPoeKind = null;
+    lastConsumedPoeAt = -Infinity;
+  }
+}
+function readBootsWorn(): boolean | null {
+  const api = itemsModule as unknown as { equipmentWorn?: (slot: "boots") => unknown };
+  if (typeof api.equipmentWorn === "function") {
+    try {
+      const worn = api.equipmentWorn("boots");
+      if (typeof worn === "boolean") return worn;
+    } catch (_e) {
+      // Fall through to the native wear flag on Longshot builds that expose it.
+    }
+  }
+  try {
+    const wornFlag = flags.get("PlayerStatus.IsActiveBoot");
+    if (wornFlag === 0 || wornFlag === 1) return wornFlag === 1;
+  } catch (_e) {
+    // Older Longshot builds may not expose this equipment flag.
+  }
+  return null;
 }
 
 // Appearance read from the options: style, colours, hide when idle and fine position adjustment.
@@ -457,10 +414,28 @@ function linkSpeed(ps: PlayerSnapshot): { horiz: number; total: number } | null 
   if (!v) return null;
   return { horiz: Math.hypot(v.x, v.z), total: Math.hypot(v.x, v.y, v.z) };
 }
+// Position-delta movement detection works even when
+// player.state().velocity is absent in a given Longshot build.
+function ironBootsMovementSpeed(ps: PlayerSnapshot, dt: number): number {
+  const p = ps?.position as { x?: unknown; z?: unknown } | null;
+  if (!p || typeof p.x !== "number" || typeof p.z !== "number" ||
+      !Number.isFinite(p.x) || !Number.isFinite(p.z)) {
+    previousIronBootPosition = null;
+    const v = ps?.velocity;
+    if (v && Number.isFinite(v.x) && Number.isFinite(v.z)) return Math.hypot(v.x, v.z);
+    return 0;
+  }
+  const previous = previousIronBootPosition;
+  previousIronBootPosition = { x: p.x, z: p.z };
+  if (!previous || dt <= 0 || dt > 0.25) return 0;
+  const speed = Math.hypot(p.x - previous.x, p.z - previous.z) / dt;
+  return Number.isFinite(speed) && speed <= 40 ? speed : 0;
+}
 
 function loadConfig(): void {
   agonyBoostEnabled = flag("agony_boost_enabled");
-  diagnosticsEnabled = flag("diagnostics_enabled");
+  poeBoostSeconds = Math.max(0, Math.min(120, num("poe_boost_seconds", POE_SECONDS)));
+  bigPoeBoostSeconds = Math.max(0, Math.min(120, num("big_poe_boost_seconds", BIG_POE_SECONDS)));
   cfg.regenDelay = num("regen_delay", cfg.regenDelay);
   cfg.regenSeconds = num("regen_seconds", cfg.regenSeconds);
   cfg.cooldown = num("cooldown", cfg.cooldown);
@@ -473,6 +448,8 @@ function loadConfig(): void {
   cfg.cost.chargeHold = num("cost_charge_hold", cfg.cost.chargeHold);
   boomerangCost = num("cost_boomerang", 2);
   hookshotCost = num("cost_hookshot", 2);
+  rangedShotCost = num("cost_ranged_shot", 1);
+  rangedHoldCostPerSecond = num("cost_ranged_hold", 1);
   liftStartCost = num("cost_lift_start", 1);
   liftThrowCost = num("cost_lift_throw", 1);
   hammerVerticalCost = num("cost_hammer_vertical", 4);
@@ -480,8 +457,8 @@ function loadConfig(): void {
   climbCostPerSecond = num("cost_climb", 1);
   sprintCostEnabled = flag("sprint_cost_enabled");
   sprintCostPerSecond = num("cost_sprint", 1);
-  sprintEnemyRange = num("sprint_enemy_range", 8);
-  hylianGuardCost = num("cost_hylian_guard", 1);
+  enemyProximityRange = num("sprint_enemy_range", 8);
+  hylianGuardCost = num("cost_hylian_guard", 0);
   attackNoChargeCost = num("cost_attack_no_charge", 3);
   // appearance
   view.simple = num("display_mode", 0) === 1;
@@ -540,7 +517,7 @@ function disableRewardSwap(): void {
 
 every(0.5, () => {
   try {
-    const held = readHeldItem("Item_AgonyStone") ?? 0;
+    const held = heldItemCount("Item_AgonyStone") ?? 0;
     const hasAgonyStone = held > 0;
     const nextState = hasAgonyStone ? "with_agony" : "without_agony";
     const swapActive = rewardSwapTwenty !== null && rewardSwapHundred !== null;
@@ -561,9 +538,27 @@ every(0.5, () => {
 // Balance presets: 0 Violent, 1 Defensive, 2 Balanced (default), 3 Custom.
 // Custom stores the player's values in the profile storage and reloads them when chosen.
 const BALANCE_PRESETS: Record<number, Record<string, number>> = {
-  0: { regen_seconds: 8, regen_delay: 1.8, cooldown: 1.2, cost_dodge: 2, cost_attack: 1, cost_jump: 2, cost_block: 3, cost_jump_attack: 4, cost_charge: 3, cost_charge_hold: 1, cost_boomerang: 1, cost_hookshot: 1, cost_lift_start: 1, cost_lift_throw: 1, cost_hammer_vertical: 3, cost_hammer_horizontal: 2, cost_climb: 1, cost_hylian_guard: 1, cost_attack_no_charge: 3, cost_sprint: 1 },
-  1: { regen_seconds: 5, regen_delay: 0.8, cooldown: 1.2, cost_dodge: 1, cost_attack: 3, cost_jump: 2, cost_block: 1, cost_jump_attack: 5, cost_charge: 4, cost_charge_hold: 2, cost_boomerang: 2, cost_hookshot: 2, cost_lift_start: 1, cost_lift_throw: 1, cost_hammer_vertical: 4, cost_hammer_horizontal: 3, cost_climb: 1, cost_hylian_guard: 1, cost_attack_no_charge: 3, cost_sprint: 1 },
-  2: { regen_seconds: 6, regen_delay: 1.5, cooldown: 1.2, cost_dodge: 2, cost_attack: 2, cost_jump: 2, cost_block: 2, cost_jump_attack: 3, cost_charge: 4, cost_charge_hold: 1, cost_boomerang: 2, cost_hookshot: 2, cost_lift_start: 1, cost_lift_throw: 1, cost_hammer_vertical: 4, cost_hammer_horizontal: 3, cost_climb: 1, cost_hylian_guard: 1, cost_attack_no_charge: 3, cost_sprint: 1 },
+  0: {
+    regen_seconds: 8, regen_delay: 1.8, cooldown: 1.2, cost_dodge: 2, cost_attack: 1, cost_jump: 2,
+    cost_block: 3, cost_jump_attack: 4, cost_charge: 3, cost_charge_hold: 1, cost_boomerang: 1,
+    cost_hookshot: 1, cost_ranged_shot: 0.8, cost_ranged_hold: 2, cost_lift_start: 1, cost_lift_throw: 1,
+    cost_hammer_vertical: 3, cost_hammer_horizontal: 2, cost_climb: 0.5, cost_hylian_guard: 2,
+    cost_attack_no_charge: 3, cost_sprint: 1, sprint_enemy_range: 12
+  },
+  1: {
+    regen_seconds: 5, regen_delay: 0.8, cooldown: 1.2, cost_dodge: 1, cost_attack: 3, cost_jump: 2,
+    cost_block: 1, cost_jump_attack: 5, cost_charge: 4, cost_charge_hold: 2, cost_boomerang: 2,
+    cost_hookshot: 2, cost_ranged_shot: 2, cost_ranged_hold: 0.5, cost_lift_start: 1, cost_lift_throw: 1,
+    cost_hammer_vertical: 4, cost_hammer_horizontal: 3, cost_climb: 0.5, cost_hylian_guard: 2,
+    cost_attack_no_charge: 3, cost_sprint: 1, sprint_enemy_range: 6
+  },
+  2: {
+    regen_seconds: 6, regen_delay: 1.5, cooldown: 1.2, cost_dodge: 2, cost_attack: 2, cost_jump: 2,
+    cost_block: 2, cost_jump_attack: 3, cost_charge: 4, cost_charge_hold: 1, cost_boomerang: 2,
+    cost_hookshot: 2, cost_ranged_shot: 1, cost_ranged_hold: 1, cost_lift_start: 1, cost_lift_throw: 1,
+    cost_hammer_vertical: 4, cost_hammer_horizontal: 3, cost_climb: 0.5, cost_hylian_guard: 0,
+    cost_attack_no_charge: 3, cost_sprint: 1, sprint_enemy_range: 8
+  },
 };
 const BALANCE_IDS = Object.keys(BALANCE_PRESETS[2]);
 const CUSTOM_KEY = "custom_balance";
@@ -609,8 +604,50 @@ function isBalanced(vals: Record<string, number>): boolean {
   return BALANCE_IDS.every((k) => vals[k] === BALANCE_PRESETS[2][k]);
 }
 
+const TUNIC_PRESET_SETTINGS: Record<AutoTunic, string> = {
+  goron: "tunic_preset_goron",
+  zora: "tunic_preset_zora",
+  hero: "tunic_preset_hero",
+};
+const TUNIC_PRESET_DEFAULTS: Record<AutoTunic, number> = { goron: 1, zora: 2, hero: 3 };
+function applyTunicBalancePreset(tunic: AutoTunic): boolean {
+  // F1 choices: Off=0, Violent=1, Defensive=2, Balanced=3.
+  const choice = Math.round(num(TUNIC_PRESET_SETTINGS[tunic], TUNIC_PRESET_DEFAULTS[tunic]));
+  const preset = choice - 1;
+  if (choice <= 0 || !BALANCE_PRESETS[preset]) return false;
+  setLive(BALANCE_PRESETS[preset]);
+  applyingPreset = true;
+  try {
+    settings.set("balance_preset" as never, preset as never);
+  } finally {
+    applyingPreset = false;
+  }
+  return true;
+}
+function resolveAutoTunic(row: string, age: unknown): AutoTunic | null {
+  if (row === "Armor_Adult_Goron" || row === "Armor_Child_Goron") return "goron";
+  if (row === "Armor_Adult_Zora" || row === "Armor_Child_Zora") return "zora";
+  if (row === "Armor_Adult_Normal" || row === "Armor_Child_Normal" ||
+      row === "Obj_Armor_Child_Normal") return "hero";
+  const ageKey = String(age ?? "").toLowerCase();
+  const ageChanged = lastAutoTunicAge !== "" && ageKey !== "" && ageKey !== lastAutoTunicAge;
+  if (row === "") {
+    // A new game commonly reports an empty tunic flag. Treat that initial/default
+    // outfit as Hero/Kokiri; ignore a one-frame blank after a known adult tunic.
+    if (lastAutoTunicRow === null || lastAutoTunicRow === "" || ageChanged) return "hero";
+    return activeAutoTunic;
+  }
+  return null;
+}
+
 changed.on((e) => {
   if (e.by !== "player" || applyingPreset) return;   // only what the player changes
+  if (e.id === "tunic_preset_goron" || e.id === "tunic_preset_zora" || e.id === "tunic_preset_hero") {
+    if (activeAutoTunic) {
+      applyTunicBalancePreset(activeAutoTunic);
+    }
+    return;
+  }
   if (e.id === "balance_preset") {
     const p = Math.round(num("balance_preset", 2));
     if (p === 3) {
@@ -677,7 +714,8 @@ pad.intercept((draft) => {
   // Bow/slingshot aiming depends on the real button, not only on the transient animation.
   if (!lockedNow) return;
   const ratio = Math.max(0, Math.min(1, st.current / st.capacity));
-  const cap = WALK_MIN + (WALK_MAX - WALK_MIN) * ratio;
+  const minWalk = exhaustionWalkMin(st.skulltulas);
+  const cap = minWalk + (WALK_MAX - minWalk) * ratio;
   const mag = Math.hypot(draft.left.x, draft.left.y);
   if (mag > cap) {
     const k = cap / mag;
@@ -695,6 +733,62 @@ function smoothWave(phase: number): number {
 function smoothStep(value: number): number {
   const t = Math.max(0, Math.min(1, value));
   return t * t * (3 - 2 * t);
+}
+
+// Gold Skulltula upgrade feedback: 1.5 s fade-in + 1.5 s fade-out.
+// At Skulltula 86, the third post-capacity upgrade tier begins: use a 5 s
+// highlight (2.5 s in / 2.5 s out) and replay the full-stamina jingle three times.
+let upgradeGlowElapsed = -1;
+let upgradeGlowDuration = 3;
+let upgradeOutlineUnlocked = false;
+let upgradeOutlineElapsed = -1;
+const UPGRADE_OUTLINE_DRAW_SECONDS = 2.5;
+let upgradeJinglePlaysLeft = 0;
+let upgradeJingleDelay = 0;
+const UPGRADE_JINGLE_INTERVAL = 1.5; // full_stamina.wav is approximately 1.38 s
+
+function startSkulltulaUpgradeFeedback(reachedThirdTier: boolean): void {
+  upgradeGlowElapsed = 0;
+  upgradeGlowDuration = reachedThirdTier ? 5 : 3;
+  if (reachedThirdTier) {
+    upgradeOutlineUnlocked = true;
+    upgradeOutlineElapsed = 0;
+    upgradeJinglePlaysLeft = 3;
+    upgradeJingleDelay = 0;
+  }
+}
+
+function tickSkulltulaUpgradeFeedback(dt: number): void {
+  const elapsed = Math.max(0, dt);
+  if (upgradeGlowElapsed >= 0) {
+    upgradeGlowElapsed += elapsed;
+    if (upgradeGlowElapsed >= upgradeGlowDuration) upgradeGlowElapsed = -1;
+  }
+  if (upgradeOutlineUnlocked && upgradeOutlineElapsed >= 0) {
+    upgradeOutlineElapsed = Math.min(UPGRADE_OUTLINE_DRAW_SECONDS, upgradeOutlineElapsed + elapsed);
+  }
+  if (upgradeJinglePlaysLeft > 0) {
+    upgradeJingleDelay -= Math.max(0, dt);
+    if (upgradeJingleDelay <= 0) {
+      if (recoverSound) play(recoverSound);
+      upgradeJinglePlaysLeft -= 1;
+      upgradeJingleDelay = UPGRADE_JINGLE_INTERVAL;
+    }
+  }
+}
+
+function skulltulaUpgradeGlowAlpha(): number {
+  if (upgradeGlowElapsed < 0) return 0;
+  const halfDuration = upgradeGlowDuration / 2;
+  return upgradeGlowElapsed <= halfDuration
+    ? smoothStep(upgradeGlowElapsed / halfDuration)
+    : smoothStep((upgradeGlowDuration - upgradeGlowElapsed) / halfDuration);
+}
+
+function skulltulaOutlineProgress(): number {
+  if (!upgradeOutlineUnlocked) return 0;
+  if (upgradeOutlineElapsed < 0) return 1;
+  return smoothStep(Math.min(1, upgradeOutlineElapsed / UPGRADE_OUTLINE_DRAW_SECONDS));
 }
 
 // All bar pulses use colour mixing. Poe speeds up near the end of its timer;
@@ -730,51 +824,129 @@ function currentBarFill(): string {
   return normalFill;
 }
 
-function drawBar(d: Draw, fill: string): void {
+// Build a straight-alpha white colour for a soft external halo (#RRGGBBAA).
+function whiteAlpha(alpha: number): string {
+  const a = Math.round(Math.max(0, Math.min(1, alpha)) * 255);
+  return "#ffffff" + a.toString(16).padStart(2, "0");
+}
+
+// The glow is entirely outside the bar. Its width equals the visible bar height (double the old width);
+// the alpha falls quadratically from the white edge to transparent at the outside.
+function drawOuterGlow(d: Draw, barX: number, barY: number, capW: number, H: number, glowAlpha: number): void {
+  if (glowAlpha <= 0.005) return;
+  const glowWidth = Math.ceil(H);
+  for (let distance = glowWidth; distance >= 1; distance--) {
+    const edge = 1 - (distance - 1) / glowWidth;
+    const alpha = 0.62 * edge * edge * glowAlpha;
+    if (alpha <= 0.005) continue;
+    const color = whiteAlpha(alpha);
+    const x = barX - distance;
+    const y = barY - distance;
+    const w = capW + distance * 2;
+    const h = H + distance * 2;
+    // Four non-overlapping strips make a continuous rectangular halo, including corners.
+    d.rect({ x, y, w, h: 1, fill: color });
+    d.rect({ x, y: y + h - 1, w, h: 1, fill: color });
+    if (h > 2) {
+      d.rect({ x, y: y + 1, w: 1, h: h - 2, fill: color });
+      d.rect({ x: x + w - 1, y: y + 1, w: 1, h: h - 2, fill: color });
+    }
+  }
+}
+
+// Reveal a rectangular perimeter clockwise in this exact order:
+// top-right -> top-left -> bottom-left -> bottom-right -> top-right.
+function drawProgressivePerimeter(
+  d: Draw, left: number, top: number, right: number, bottom: number,
+  progress: number, color: string, thickness: number
+): void {
+  const horizontal = right - left;
+  const vertical = bottom - top;
+  let remaining = Math.max(0, Math.min(1, progress)) * 2 * (horizontal + vertical);
+
+  const topLength = Math.min(horizontal, remaining);
+  if (topLength > 0) d.rect({ x: right - topLength, y: top, w: topLength, h: thickness, fill: color });
+  remaining -= topLength;
+
+  const leftLength = Math.min(vertical, Math.max(0, remaining));
+  if (leftLength > 0) d.rect({ x: left, y: top, w: thickness, h: leftLength, fill: color });
+  remaining -= leftLength;
+
+  const bottomLength = Math.min(horizontal, Math.max(0, remaining));
+  if (bottomLength > 0) d.rect({ x: left, y: bottom - thickness, w: bottomLength, h: thickness, fill: color });
+  remaining -= bottomLength;
+
+  const rightLength = Math.min(vertical, Math.max(0, remaining));
+  if (rightLength > 0) d.rect({ x: right - thickness, y: bottom - rightLength, w: thickness, h: rightLength, fill: color });
+}
+
+// Only unlocked at 86 Skulltulas. The line is outside the original black bar frame
+// and remains completely drawn after its one-time reveal.
+function drawPermanentUpgradeOutline(
+  d: Draw, barX: number, barY: number, capW: number, H: number, progress: number
+): void {
+  if (!upgradeOutlineUnlocked || progress <= 0) return;
+  drawProgressivePerimeter(
+    d, barX - 3, barY - 3, barX + capW + 3, barY + H + 3,
+    progress, "#000000", 1
+  );
+  drawProgressivePerimeter(
+    d, barX - 2, barY - 2, barX + capW + 2, barY + H + 2,
+    progress, "#e6e6e6", 2
+  );
+}
+
+function drawBar(d: Draw, fill: string, glowAlpha: number, outlineProgress: number): void {
   const capW = st.capacity * SEG_W;
   const H = view.simple ? BAR_H_SIMPLE : BAR_H;
-  const oy = (BAR_H - H) / 2;   // the canvas always has full height; the simplified style is centred in it
+  const oy = (BAR_H - H) / 2;
+  const barX = GLOW_PAD;
+  const barY = GLOW_PAD + oy;
+
+  // The transparent white halo is outside the bar, never over its segments.
+  drawOuterGlow(d, barX, barY, capW, H, glowAlpha);
+
   if (view.simple) {
-    // Simplified style: a single bar, with the same highlight and shadow as a large segment.
     const fillW = Math.max(0, st.current * SEG_W - 2);
     const lightS = mixHex(fill, "#ffffff", 0.45);
     const darkS = mixHex(fill, "#000000", 0.4);
-    d.rect({ x: 0, y: oy, w: capW, h: H, fill: "#1a1a1a" });
+    d.rect({ x: barX, y: barY, w: capW, h: H, fill: "#1a1a1a" });
     if (fillW > 0) {
-      d.rect({ x: 1, y: oy + 1, w: fillW, h: H - 2, fill });              // bar body
-      d.rect({ x: 1, y: oy + 1, w: fillW, h: 2, fill: lightS });          // light top
-      d.rect({ x: 1, y: oy + 1, w: 1, h: H - 2, fill: lightS });          // light left
-      d.rect({ x: 1, y: oy + H - 3, w: fillW, h: 2, fill: darkS });       // dark bottom
-      d.rect({ x: fillW, y: oy + 1, w: 1, h: H - 2, fill: darkS });       // dark right
+      d.rect({ x: barX + 1, y: barY + 1, w: fillW, h: H - 2, fill });
+      d.rect({ x: barX + 1, y: barY + 1, w: fillW, h: 2, fill: lightS });
+      d.rect({ x: barX + 1, y: barY + 1, w: 1, h: H - 2, fill: lightS });
+      d.rect({ x: barX + 1, y: barY + H - 3, w: fillW, h: 2, fill: darkS });
+      d.rect({ x: barX + fillW, y: barY + 1, w: 1, h: H - 2, fill: darkS });
     }
-    d.rect({ x: 0, y: oy, w: capW, h: H, stroke: "#000000", lineWidth: 1 });
+    d.rect({ x: barX, y: barY, w: capW, h: H, stroke: "#000000", lineWidth: 1 });
+    drawPermanentUpgradeOutline(d, barX, barY, capW, H, outlineProgress);
     return;
   }
-  d.rect({ x: 0, y: 0, w: capW, h: H, fill: "#1a1a1a" });
-  d.rect({ x: 1, y: 1, w: Math.max(0, st.current * SEG_W - 2), h: H - 2, fill });
-  // Per-segment bevel: light highlight on top and left, dark shadow at the bottom and right.
+
+  d.rect({ x: barX, y: barY, w: capW, h: H, fill: "#1a1a1a" });
+  d.rect({ x: barX + 1, y: barY + 1, w: Math.max(0, st.current * SEG_W - 2), h: H - 2, fill });
   const light = mixHex(fill, "#ffffff", 0.45);
   const dark = mixHex(fill, "#000000", 0.4);
   const fillEnd = st.current * SEG_W - 1;
   for (let i = 0; i < st.capacity; i++) {
-    const x0 = i * SEG_W + 1;
-    const sw = Math.min(SEG_W - 2, fillEnd - x0);
+    const x0 = barX + i * SEG_W + 1;
+    const sw = Math.min(SEG_W - 2, fillEnd - i * SEG_W - 1);
     if (sw <= 0) break;
-    d.rect({ x: x0, y: 1, w: sw, h: 2, fill: light });                  // light top
-    d.rect({ x: x0, y: 1, w: 1, h: H - 2, fill: light });           // light left
-    d.rect({ x: x0, y: H - 3, w: sw, h: 2, fill: dark });           // dark bottom
-    d.rect({ x: x0 + sw - 1, y: 1, w: 1, h: H - 2, fill: dark });   // dark right
+    d.rect({ x: x0, y: barY + 1, w: sw, h: 2, fill: light });
+    d.rect({ x: x0, y: barY + 1, w: 1, h: H - 2, fill: light });
+    d.rect({ x: x0, y: barY + H - 3, w: sw, h: 2, fill: dark });
+    d.rect({ x: x0 + sw - 1, y: barY + 1, w: 1, h: H - 2, fill: dark });
   }
-  // segment separators
   for (let i = 1; i < st.capacity; i++) {
-    d.rect({ x: i * SEG_W - 1, y: 0, w: 1, h: H, fill: "#000000" });
+    d.rect({ x: barX + i * SEG_W - 1, y: barY, w: 1, h: H, fill: "#000000" });
   }
-  d.rect({ x: 0, y: 0, w: capW, h: H, stroke: "#000000", lineWidth: 1 });
+  d.rect({ x: barX, y: barY, w: capW, h: H, stroke: "#000000", lineWidth: 1 });
+  drawPermanentUpgradeOutline(d, barX, barY, capW, H, outlineProgress);
 }
 
-function paint(playing: boolean, fill: string): void {
+function paint(playing: boolean, fill: string, glowAlpha: number, outlineProgress: number): void {
   canvas.redraw((d: Draw) => {
-    if (playing) drawBar(d, fill);
+    if (playing) drawBar(d, fill, glowAlpha, outlineProgress);
   });
 }
 
@@ -803,8 +975,8 @@ function screenPos(sc: Screen): Pt {
   const prof = profileFor(sc);
   const x0 = prof ? prof.x : 96 + OFFSET_X;
   const y0 = prof ? prof.y : 96 + OFFSET_Y;
-  const x = Math.max(0, Math.min(vw - BAR_W, x0));
-  const y = Math.max(0, Math.min(vh - BAR_H, y0));
+  const x = Math.max(GLOW_PAD, Math.min(vw - BAR_W - GLOW_PAD, x0));
+  const y = Math.max(GLOW_PAD, Math.min(vh - BAR_H - GLOW_PAD, y0));
   return { x, y };
 }
 
@@ -815,6 +987,45 @@ let lastSkull: number | null | undefined = undefined;
 const PLAYER_POLL_SECONDS = 0.5;
 let playerPollRemaining = 0;
 let cachedPlayer: any = null;
+
+const GUARDBREAK_BODY_REQUEST = "GuardFailHit";
+const GUARDBREAK_VOICE_REQUEST = "VoiceGuardHit";
+const GUARDBREAK_BODY_REPLACEMENT = "GuardBreak";
+const GUARDBREAK_VOICE_REPLACEMENT = "VoiceGuardBreak";
+let guardbreakRulesSignature = "";
+function updateGuardbreakAnimationRules(inPlay: boolean): void {
+  const shieldMultiplier = mirrorShieldEquipped ? 2 / 3 : hylianShieldEquipped && linkIsChild ? 4 / 3 : 1;
+  const blockCost = Math.max(0, cfg.cost.block * shieldMultiplier);
+  const blockChargeEligible = st.lastAction !== "block" || st.clock - st.lastChargeAt >= cfg.cooldown;
+  const armed = inPlay && !mirrorShieldEquipped && !st.boost && st.poe <= 0 &&
+    (st.locked || (blockChargeEligible && blockCost > 0 && st.current <= blockCost + 0.001));
+  const mode = armed ? (st.locked ? "locked" : "armed") : "off";
+  const shieldMode = mirrorShieldEquipped ? "mirror" : hylianShieldEquipped ? "hylian" : "normal";
+  const actorKey = cachedPlayer?.key ? String(cachedPlayer.key) : "";
+  const signature = `${mode}:${shieldMode}:${actorKey}`;
+  if (signature === guardbreakRulesSignature) return;
+  const actorFilter: Record<string, string> = actorKey ? { key: actorKey } : { type: "Player" };
+  const rules: Array<Record<string, string | number | boolean>> = [];
+  if (armed) {
+    rules.push(
+      { ...actorFilter, slot: animSlots.body, name: GUARDBREAK_BODY_REQUEST, replace: GUARDBREAK_BODY_REPLACEMENT },
+      { ...actorFilter, slot: animSlots.face, name: GUARDBREAK_BODY_REQUEST, replace: GUARDBREAK_BODY_REPLACEMENT },
+      { ...actorFilter, slot: animSlots.voice, name: GUARDBREAK_VOICE_REQUEST, replace: GUARDBREAK_VOICE_REPLACEMENT },
+      { ...actorFilter, slot: animSlots.voice, name: GUARDBREAK_VOICE_REPLACEMENT, replace: GUARDBREAK_VOICE_REPLACEMENT }
+    );
+    if (st.locked) rules.push({ ...actorFilter, slot: animSlots.voice, cancel: true });
+  }
+  try {
+    setAnimationRules(rules as never);
+    guardbreakRulesSignature = signature;
+  } catch (_error) { /* Retry on the next frame. */ }
+}
+try {
+  guarded.on((event) => {
+    if (cachedPlayer?.key && event.key !== cachedPlayer.key) return;
+    if (event.reaction === "held" && !event.nayrusLove) resetRegenDelay(st);
+  }, { type: "Player" });
+} catch (_error) { /* Action-based block detection remains available. */ }
 
 let pos: Pt | null = null;   // bar position for the current resolution (calculated once)
 
@@ -843,18 +1054,27 @@ function Stamina() {
   useFrame((frame) => {
     try {
       const ps = playerState();
+      // Resolve the Enemy_* gate lazily and at most once per frame. Both the behaviour
+      // and animation paths can report the same dodge during a transition.
+      let dodgeEnemyNearby: boolean | null = null;
+      const hasNearbyEnemyForDodge = (): boolean => {
+        if (dodgeEnemyNearby !== null) return dodgeEnemyNearby;
+        dodgeEnemyNearby = false;
+        try {
+          const pos = ps?.position;
+          if (pos) {
+            dodgeEnemyNearby = list({
+              typePrefix: "Enemy_",
+              near: { position: pos, within: enemyProximityRange },
+              limit: 1,
+            }).length > 0;
+          }
+        } catch (_e) {
+          dodgeEnemyNearby = false;
+        }
+        return dodgeEnemyNearby === true;
+      };
       const playerGait = (ps as (PlayerSnapshot & { gait?: string | null }) | null)?.gait ?? null;
-      if (diagnosticsEnabled && playerGait !== diagnosticLastGait) {
-        diagnosticLastGait = playerGait;
-        addDiagnosticEvent(st.clock, `Marcha do Link: ${playerGait ?? "indisponível"}`);
-      }
-      sampleDiagnosticSpeed(ps?.position, frame.dt);
-      diagnosticReadWindowSeconds += frame.dt;
-      if (diagnosticReadWindowSeconds >= 5) {
-        diagnosticReadsPerSecond = diagnosticItemReadCount / diagnosticReadWindowSeconds;
-        diagnosticReadWindowSeconds = 0;
-        diagnosticItemReadCount = 0;
-      }
       agonyPollRemaining -= frame.dt;
       if (agonyPollRemaining <= 0) {
         agonyPollRemaining = AGONY_POLL_SECONDS;
@@ -867,26 +1087,89 @@ function Stamina() {
         }
       }
       const gameSnapshot = gameState() as unknown as { mode?: unknown; map?: unknown; age?: unknown };
+      linkIsChild = gameSnapshot.age === "child";
       const mode = gameSnapshot.mode;
       inPlay = mode === "play";
-      diagnosticMode = String(gameSnapshot.mode ?? "?");
-      diagnosticMap = String(gameSnapshot.map ?? "?");
-      diagnosticAge = String(gameSnapshot.age ?? "?");
-      diagnosticInventoryPollRemaining -= frame.dt;
-      if (diagnosticsEnabled && inPlay && diagnosticInventoryPollRemaining <= 0) {
-        refreshDiagnosticInventory();
-        diagnosticInventoryPollRemaining = 3.0;
+      if (inPlay) pollPoeBottleContents(frame.dt);
+
+      // Read the selected shield, assigned boots + worn state, and tunic mapping.
+      // A null/unreadable flag preserves the last known state instead of guessing "none".
+      if (!inPlay) {
+        shieldEquipmentPollRemaining = 0;
+        hylianShieldEquipped = false;
+        mirrorShieldEquipped = false;
+        ironBootsEquipped = false;
+        setActionCostMultiplier(1);
+        activeAutoTunic = null;
+        lastAutoTunicRow = null;
+        lastAutoTunicAge = "";
+      } else {
+        shieldEquipmentPollRemaining -= frame.dt;
+        if (shieldEquipmentPollRemaining <= 0) {
+          shieldEquipmentPollRemaining = SHIELD_EQUIPMENT_POLL_SECONDS;
+          const shieldRow = textFlag("PlayerStatus.EquipShield");
+          if (shieldRow !== null) {
+            hylianShieldEquipped = shieldRow === HYLIAN_SHIELD_EQUIPMENT;
+            mirrorShieldEquipped = shieldRow === MIRROR_SHIELD_EQUIPMENT;
+          }
+
+          const bootRow = textFlag("PlayerStatus.EquipBoot");
+          if (bootRow !== null) {
+            let nextIronBoots = false;
+            if (bootRow === IRON_BOOTS_EQUIPMENT) {
+              const worn = readBootsWorn();
+              if (worn !== null) nextIronBoots = worn;
+            }
+            ironBootsEquipped = nextIronBoots;
+          }
+
+          const tunicRow = textFlag("PlayerStatus.EquipArmor");
+          if (tunicRow !== null) {
+            const ageKey = String(gameSnapshot.age ?? "").toLowerCase();
+            const ageChanged = lastAutoTunicAge !== "" && ageKey !== "" && ageKey !== lastAutoTunicAge;
+            const nextTunic = resolveAutoTunic(tunicRow, gameSnapshot.age);
+            if (tunicRow !== "" || lastAutoTunicRow === null || lastAutoTunicRow === "" || ageChanged) {
+              lastAutoTunicRow = tunicRow;
+              if (ageKey !== "") lastAutoTunicAge = ageKey;
+            }
+            if (nextTunic !== activeAutoTunic) {
+              activeAutoTunic = nextTunic;
+              if (nextTunic) applyTunicBalancePreset(nextTunic);
+            }
+          }
+        }
+        const nextHylianPenalty = hylianShieldEquipped && linkIsChild;
+        const shieldMultiplier = mirrorShieldEquipped ? 2 / 3 : nextHylianPenalty ? 4 / 3 : 1;
+        setActionCostMultiplier(shieldMultiplier);
       }
       playerPollRemaining -= frame.dt;
       if (playerPollRemaining <= 0) {
         playerPollRemaining = PLAYER_POLL_SECONDS;
-        const sk = ps?.skulltulas ?? null;
-        if (sk !== lastSkull) {
+        const sk = ps?.skulltulas;
+        // R/L quick-select can briefly make the player snapshot (or this field) unavailable.
+        // Never turn a missing reading into zero: setSkulltulas(0) would clamp current stamina
+        // to the 8-segment base, and restoring the real count would not restore that lost value.
+        if (inPlay && typeof sk === "number" && Number.isFinite(sk) && sk !== lastSkull) {
+          if (typeof lastSkull !== "number") {
+            // Loading a save already past 86 shows the permanent outline immediately,
+            // without replaying the unlock sound or animation.
+            upgradeOutlineUnlocked = sk >= 86;
+            upgradeOutlineElapsed = upgradeOutlineUnlocked ? UPGRADE_OUTLINE_DRAW_SECONDS : -1;
+          } else if (sk > lastSkull && sk >= 51) {
+            const reachedThirdTier = lastSkull < 86 && sk >= 86;
+            startSkulltulaUpgradeFeedback(reachedThirdTier);
+            lastActiveClock = st.clock;
+          } else if (sk < 86) {
+            upgradeOutlineUnlocked = false;
+            upgradeOutlineElapsed = -1;
+          }
           lastSkull = sk;
-          setSkulltulas(st, sk ?? 0);
+          setSkulltulas(st, sk);
         }
         cachedPlayer = list({ type: "Player" })[0] ?? null;
+        if (cachedPlayer) captureGuardbreakSoundCatalog(cachedPlayer);
       }
+      tickSkulltulaUpgradeFeedback(frame.dt);
       if (inPlay) tick(st, frame.dt);
       const blinkMode = st.boost ? "reward" : st.poe > 0 ? "poe" : "none";
       if (blinkMode !== previousBlinkMode) {
@@ -896,7 +1179,7 @@ function Stamina() {
       if (st.boost) {
         boostBlinkPhase += frame.dt / SLOW_HALF;
       } else if (st.poe > 0) {
-        const remaining = Math.max(0, Math.min(1, st.poe / POE_SECONDS));
+        const remaining = Math.max(0, Math.min(1, st.poe / Math.max(0.001, poeTotalSeconds)));
         const halfCycle = 0.15 + 0.45 * remaining; // 0.60 s at the start -> 0.15 s at the end
         boostBlinkPhase += frame.dt / halfCycle;
       } else {
@@ -937,12 +1220,6 @@ function Stamina() {
       // Costs for actions identified by Link's animations.
       const entered = bodyName !== prevBodyName;
       const voiceName = slots.find((slot) => slot.slot === animSlots.voice)?.name ?? "";
-      diagnosticBehaviour = String(behaviour ?? "—");
-      diagnosticBody = bodyName || "—";
-      diagnosticVoice = voiceName || "—";
-      diagnosticLife = typeof ps?.life === "number"
-        ? `${ps.life.toFixed(2)} / ${typeof ps?.maxLife === "number" ? ps.maxLife.toFixed(2) : "?"}`
-        : "indisponível";
       // WeaponEquipOff lasts a few frames; remembers the evidence before the inventory polls.
       if (bodyName === "WeaponEquipOff" || slots.some((slot) => slot.name === "WeaponEquipOff" || slot.name === "WeaponEquipOffUpper")) {
         lastWeaponEquipOffAt = st.clock;
@@ -952,8 +1229,7 @@ function Stamina() {
       if (inventoryPollRemaining <= 0) {
         inventoryPollRemaining = 0.3;
         try {
-          const chu = readHeldItem("Item_Bombchu");
-          diagnosticInventory.bombchu = chu;
+          const chu = heldItemCount("Item_Bombchu");
           if (typeof chu === "number" && chu !== bombchuInventoryCount) {
             const previousChu = bombchuInventoryCount;
             bombchuInventoryCount = chu;
@@ -966,8 +1242,7 @@ function Stamina() {
           // A temporary failure will be retried on the next poll.
         }
         try {
-          const count = readHeldItem("Item_Bomb");
-          diagnosticInventory.bomb = count;
+          const count = heldItemCount("Item_Bomb");
           if (typeof count === "number" && count !== bombInventoryCount) {
             const previous = bombInventoryCount;
             bombInventoryCount = count;
@@ -997,13 +1272,7 @@ function Stamina() {
         // session; the shot animation (in any slot) ends it without a second segment charge.
         const rangedAnimationNames = slots.map((slot) => slot.name ?? "");
         const rangedNames = [bodyName, ...rangedAnimationNames];
-        const rangedWeaponHint = rangedWeaponFromAnimations(rangedNames);
-        const shootingNow = rangedNames.some((name) => BOW_SETS.shoot.includes(name));
-        const rangedAnimationSignature = rangedNames.filter((name) => /bow|sling|shot|arrow|projectile/i.test(name)).join("/");
-        if (diagnosticsEnabled && rangedAnimationSignature !== diagnosticLastRangedAnimationSignature) {
-          diagnosticLastRangedAnimationSignature = rangedAnimationSignature;
-          addDiagnosticEvent(st.clock, `Animações ranged: ${rangedAnimationSignature || "nenhuma"}`);
-        }
+        const rangedWeaponHint = rangedWeaponFromAnimations(rangedNames, frame.dt);
         rangedAmmoPollRemaining = Math.max(0, rangedAmmoPollRemaining - frame.dt);
         const watchedWeapon = rangedBow.getLoadedWeapon() ?? rangedWeaponHint;
         let ammoSnapshot: RangedAmmoSnapshot | null = null;
@@ -1020,14 +1289,18 @@ function Stamina() {
         if (behaviour === "Charge") lastChargeBehaviourAt = st.clock;
         if (entered && (bodyName === "ChargeAttack" || bodyName === "ChargeAttackReverse")) {
           const charged = behaviour === "Charge" || st.clock - lastChargeBehaviourAt <= CHARGE_RECENT;
-          if (!charged) spendSegments(st, attackNoChargeCost, "spin-attack");
+          if (!charged) spendSegments(st, attackNoChargeCost);
         }
 
         // Climbing: 1 segment per second ONLY while Link moves on the wall (ClimbMove).
         // Standing still on the wall costs nothing; a wall jump costs the same as a normal jump.
         const sp = linkSpeed(ps);
+        const ironBootsSpeed = ironBootsMovementSpeed(ps, frame.dt);
+        if (ironBootsEquipped && ironBootsSpeed > IRON_BOOTS_MOVE_MIN) {
+          spendSegments(st, IRON_BOOTS_DRAIN_PER_SECOND * frame.dt);
+        }
         if (behaviour === "Climb" && bodyName === "ClimbMove" && (sp?.total ?? 0) > CLIMB_MOVE_MIN) {
-          spendSegments(st, climbCostPerSecond * frame.dt, "climb");
+          spendSegments(st, climbCostPerSecond * frame.dt);
         }
         // Wall jump: same cost as a normal jump. Detected by entry into the body OR by the jump voice,
         // because consecutive jumps may not change the body. The 0.25 s interval merges the body entry
@@ -1035,7 +1308,7 @@ function Stamina() {
         const climbJumpStart = (entered && bodyName === "ClimbJump") || (voiceName === "VoiceClimbJump" && voiceName !== prevVoiceName);
         if (climbJumpStart && st.clock - lastClimbJumpAt > 0.25) {
           lastClimbJumpAt = st.clock;
-          spendSegments(st, cfg.cost.jump, "climb-jump");
+          spendSegments(st, cfg.cost.jump);
         }
         // No stamina on the wall: releases automatically (B). Meanwhile the analog stick is locked.
         wallLockedNow = st.locked && behaviour === "Climb" && bodyName.startsWith("Climb");
@@ -1046,8 +1319,8 @@ function Stamina() {
         }
         if (!wallLockedNow) wallReleaseSent = false;
 
-        // Hylian Shield: each detected block (CrouchGuardFailHit body) charges 1.
-        if (entered && bodyName === "CrouchGuardFailHit") spendSegments(st, hylianGuardCost, "hylian-shield-block");
+        // Hylian Shield: each detected crouched block uses the F1 cost (0 by default).
+        if (entered && bodyName === "CrouchGuardFailHit") spendSegments(st, hylianGuardCost);
 
         // Sprint (F1 toggle): the gait identifies the real dash, not a controller button.
         // A roll seen shortly before sprint adds a 0.5 s delay; direct Longshot Sprint (L3) is immediate.
@@ -1055,7 +1328,6 @@ function Stamina() {
           rollStartedAt = st.clock;
           sprintActive = false;
           sprintChargeAt = -Infinity;
-          if (diagnosticsEnabled) addDiagnosticEvent(st.clock, "Rolamento detectado: aguardando possível sprint por 0,5 s");
         }
         const aiming = (behaviour ?? "").startsWith("LockOn") || rangedBow.isDraining();
         const airborne = behaviour === "Jump" || behaviour === "Land" || behaviour === "Fall" || bodyName === "Jump" || bodyName === "Land" || bodyName === "Fall";
@@ -1074,14 +1346,6 @@ function Stamina() {
             const startedAfterRoll = sinceRoll >= 0 && sinceRoll <= SPRINT_ROLL_WINDOW;
             sprintChargeAt = startedAfterRoll ? rollStartedAt + SPRINT_ROLL_DELAY : st.clock;
             rollStartedAt = -Infinity; // consume this roll so a later direct sprint is not delayed
-            if (diagnosticsEnabled) {
-              addDiagnosticEvent(
-                st.clock,
-                startedAfterRoll
-                  ? "Sprint iniciado após rolamento: cobrança liberada 0,5 s após o roll"
-                  : "Sprint iniciado diretamente: cobrança sem atraso"
-              );
-            }
           }
           sprintActive = true;
           sprintFastAt = st.clock;
@@ -1093,7 +1357,7 @@ function Stamina() {
         }
 
         const sprintingNow = sprintCostEnabled && !aiming && (sprintGaitNow || sprintAirborneGrace);
-        // The restored enemy gate is polled only during a real sprint session and after its roll delay.
+        // The enemy gate is polled only during a real sprint session and after its roll delay.
         if (!sprintingNow || st.clock < sprintChargeAt) {
           enemyNear = false;
           enemyPollRemaining = 0;
@@ -1101,27 +1365,18 @@ function Stamina() {
           enemyPollRemaining -= frame.dt;
           if (enemyPollRemaining <= 0) {
             enemyPollRemaining = SPRINT_ENEMY_POLL;
-            const wasEnemyNear = enemyNear;
             enemyNear = false;
             try {
               const pos = ps?.position;
               if (pos) {
                 enemyNear = list({
                   typePrefix: "Enemy_",
-                  near: { position: pos, within: sprintEnemyRange },
+                  near: { position: pos, within: enemyProximityRange },
                   limit: 1,
                 }).length > 0;
               }
             } catch (_e) {
               enemyNear = false;
-            }
-            if (diagnosticsEnabled && enemyNear !== wasEnemyNear) {
-              addDiagnosticEvent(
-                st.clock,
-                enemyNear
-                  ? "Sprint: inimigo detectado no raio (" + sprintEnemyRange + " m)"
-                  : "Sprint: nenhum inimigo no raio configurado"
-              );
             }
           }
         }
@@ -1129,35 +1384,35 @@ function Stamina() {
         const wasSprintCharging = sprintCharging;
         sprintCharging = sprintingNow && st.clock >= sprintChargeAt && enemyNear;
         if (sprintCharging) {
-          spendSegments(st, sprintCostPerSecond * frame.dt, "sprint");
+          spendSegments(st, sprintCostPerSecond * frame.dt);
         } else if (wasSprintCharging) {
           // Stop charging immediately when sprint ends or Link leaves the enemy radius.
           st.idle = cfg.regenDelay;
         }
 
         // Boomerang: only the throw has a cost. HoldItem was removed because it is not reliable.
-        if (entered && bodyName === "BoomerangThrow") spendSegments(st, boomerangCost, "boomerang");
+        if (entered && bodyName === "BoomerangThrow") spendSegments(st, boomerangCost);
 
         // Hookshot: charges only at the start of the shot.
-        if (entered && bodyName === "HookshotShoot") spendSegments(st, hookshotCost, "hookshot");
+        if (entered && bodyName === "HookshotShoot") spendSegments(st, hookshotCost);
 
         // LiftUp starts a persistent session: drains 1/s even after the
         // animation changes to Wait. The session only ends when LiftThrow is detected.
         if (entered && bodyName === "LiftUp" && !liftDrainActive) {
-          startExternalHold(st, liftStartCost, 0, "lift-object")
+          startExternalHold(st, liftStartCost, 0)
           liftDrainActive = true;
           heldLifeLast = null;
         }
         // If a boost cleared the internal drain state, it resumes without charging the entry again.
         if (liftDrainActive && !st.holding) {
-          startExternalHold(st, 0, 0, "lift-object")
+          startExternalHold(st, 0, 0)
         }
 
         // Hammer: 1 hit = one rise of the hammer voice (the CutS1 body can stay the same between
         // hits, so we do not use the body change). Vertical 4 segments; horizontal 3.
         if (hammerActive && voiceName !== prevVoiceName) {
           const horizontal = voiceName === "VoiceHammerAttackHorizontal";
-          spendSegments(st, horizontal ? hammerHorizontalCost : hammerVerticalCost, horizontal ? "hammer-horizontal" : "hammer-vertical");
+          spendSegments(st, horizontal ? hammerHorizontalCost : hammerVerticalCost);
         }
         // Deku Stick: charges when the body advances between CutS1/CutS2/CutS3
         // during BasicAttack. Some hits repeat the same CutS1 body; in those
@@ -1170,7 +1425,7 @@ function Stamina() {
           const newBodyHit = entered;
           const repeatedBodyHit = !entered && attackVoice && voiceName !== prevVoiceName;
           if (newBodyHit || repeatedBodyHit) {
-            spendSegments(st, cfg.cost.attack, "deku-stick-hit");
+            spendSegments(st, cfg.cost.attack);
           }
         }
       } else {
@@ -1182,9 +1437,10 @@ function Stamina() {
         rollStartedAt = -Infinity;
         enemyNear = false;
         enemyPollRemaining = 0;
-        diagnosticLastGait = null;
+        previousIronBootPosition = null;
         rangedCancelRequested = false;
-        diagnosticLastRangedAnimationSignature = "";
+        rangedWeaponInventory = null;
+        rangedWeaponPollRemaining = 0;
         if (rangedBow.isDraining()) stopExternalHold(st);
         rangedBow.reset();
         rangedAmmoPollRemaining = 0;
@@ -1206,7 +1462,7 @@ function Stamina() {
           liftDrainActive = false;
           heldLifeLast = null;
         }
-        if (inPlay && entered) spendSegments(st, liftThrowCost, "lift-throw");
+        if (inPlay && entered) spendSegments(st, liftThrowCost);
       }
       // LiftPut ends both inventory items and generic objects (rocks,
       // chickens, etc.) started by LiftUp. Costs no stamina.
@@ -1275,7 +1531,7 @@ function Stamina() {
 
       // Entering a dodge animation from another animation (e.g. SideStepLand -> SideStep, or -> BackFlip).
       if (inPlay && DODGE_ANIMS.has(bodyName) && bodyName !== prevBodyName) {
-        dodgeAgain(st);
+        dodgeAgain(st, hasNearbyEnemyForDodge());
       }
       if (!st.boost && bodyName === POE_ANIM && bodyName !== prevBodyName) {
         poeWaiting = true;
@@ -1287,24 +1543,33 @@ function Stamina() {
         const control = mode === "play" && (behaviour === "Wait" || behaviour === "Walk") && !anim.startsWith("Demo");
         poeCtrl = control ? poeCtrl + frame.dt : 0;
         if (poeCtrl >= POE_CONTROL_HOLD) {
+          const recentBottleKind = lastConsumedPoeKind !== null && st.clock - lastConsumedPoeAt <= POE_BOTTLE_MATCH_SECONDS
+            ? lastConsumedPoeKind
+            : null;
+          // If the bottle enum could not be read, default to normal Poe to preserve
+          // the old 10-second behaviour rather than accidentally granting 30 seconds.
+          const kind = recentBottleKind ?? "normal";
+          const duration = kind === "big" ? bigPoeBoostSeconds : poeBoostSeconds;
           poeWaiting = false;
-          startPoe(st);
+          startPoe(st, duration);
+          poeTotalSeconds = duration;
+          lastConsumedPoeKind = null;
+          lastConsumedPoeAt = -Infinity;
           if (poeStartSound) play(poeStartSound);
         }
       }
       prevBodyName = bodyName;
       prevVoiceName = voiceName;
 
-      // Block transition: turns on/off the rule that cancels the game's voice animations.
+      // Exhaustion audio/state transitions. Guardbreak animation interception is
+      // managed separately after the action cost has been processed below.
       if (st.boost && wasLocked) {
         wasLocked = false;
-        setAnimationRules([]);
         standIdle = 0;
       }
       if (st.locked !== wasLocked) {
         wasLocked = st.locked;
         standIdle = 0;
-        setAnimationRules(st.locked ? [{ slot: animSlots.voice, cancel: true }] : []);
         if (st.locked) {
           if (exhaustSound) play(exhaustSound);
         } else if (recoverSound) {
@@ -1326,32 +1591,40 @@ function Stamina() {
         standIdle = 0;
       }
 
-      if (inPlay && behaviour && behaviour !== lastBehaviour) onEnter(st, behaviour);
+      if (inPlay && behaviour && behaviour !== lastBehaviour) {
+        const isDodgeBehaviour = behaviour === "Rolling" || behaviour === "BackFlip" || behaviour === "SideStep";
+        onEnter(st, behaviour, !isDodgeBehaviour || hasNearbyEnemyForDodge());
+      }
+      // Arm while stamina is still at or below one guard's cost, before the next
+      // native GuardFailHit request is made. This also covers the first block that
+      // consumes the final stamina fraction.
+      updateGuardbreakAnimationRules(inPlay);
       lastBehaviour = behaviour;
-
-      diagnosticTraceFlushRemaining -= frame.dt;
-      if (diagnosticTraceFlushRemaining <= 0) {
-        diagnosticTraceFlushRemaining = 1.0;
-        flushDiagnosticAggregates();
-      }
-      diagnosticUiPollRemaining -= frame.dt;
-      if (diagnosticHud && (diagnosticsEnabled !== diagnosticWasEnabled || (diagnosticsEnabled && diagnosticUiPollRemaining <= 0))) {
-        diagnosticWasEnabled = diagnosticsEnabled;
-        diagnosticUiPollRemaining = 0.25;
-        try { diagnosticHud.update(h(DiagnosticPanel, {})); } catch (_e) {}
-      }
 
       // Uses the final colour as part of the key: the bar redraws when an RGB channel actually changes,
       // without limiting the fades to a few visible steps.
       const fill = currentBarFill();
-      // Hide when idle: appears when stamina changes, and disappears after show_seconds of inactivity.
+      const glowAlpha = skulltulaUpgradeGlowAlpha();
+      const outlineProgress = skulltulaOutlineProgress();
+      const outlineRevealActive = upgradeOutlineUnlocked && upgradeOutlineElapsed >= 0 &&
+        upgradeOutlineElapsed < UPGRADE_OUTLINE_DRAW_SECONDS;
+      const upgradeVisualActive = upgradeGlowElapsed >= 0 || outlineRevealActive;
+      // A completed 86-Skulltula outline remains visible as a permanent upgrade indicator.
       if (st.current !== lastCurrent || st.poe > 0 || st.locked || st.holding) lastActiveClock = st.clock;
       lastCurrent = st.current;
-      const visible = !view.hideAlways && (!view.hideIdle || st.clock - lastActiveClock < view.showSeconds || st.poe > 0 || st.locked || st.holding);
-      const key = `${mode}|${Math.round(st.current * SEG_W)}|${Math.round(st.capacity * SEG_W)}|${fill}|${view.version}|${view.simple}|${visible}`;
+      const visible = !view.hideAlways && (
+        !view.hideIdle ||
+        st.clock - lastActiveClock < view.showSeconds ||
+        st.poe > 0 ||
+        st.locked ||
+        st.holding ||
+        upgradeVisualActive ||
+        upgradeOutlineUnlocked
+      );
+      const key = `${mode}|${Math.round(st.current * SEG_W)}|${Math.round(st.capacity * SEG_W)}|${fill}|${view.version}|${view.simple}|${visible}|${Math.round(glowAlpha * 255)}|${Math.round(outlineProgress * 255)}`;
       if (key !== lastKey) {
         lastKey = key;
-        paint(inPlay && visible, fill);
+        paint(inPlay && visible, fill, glowAlpha, outlineProgress);
       }
     } catch (_e) {
       // An isolated error in a frame does not stop the following frames.
@@ -1359,14 +1632,14 @@ function Stamina() {
   });
   // Fixed root in the top-left corner (stack: false): the position comes from translate, without the HUD stacking.
   if (HAS_DPAD) {
-    return h(Box, { style: { translate: { x: at.x, y: at.y } } },
-      h(Canvas, { canvas, style: { size: { width: BAR_W, height: BAR_H } } }),
+    return h(Box, { style: { translate: { x: at.x - GLOW_PAD, y: at.y - GLOW_PAD } } },
+      h(Canvas, { canvas, style: { size: { width: CANVAS_W, height: CANVAS_H } } }),
     );
   }
   // Without dpadIconAnchor: the same position per screen, with the HUD margin (96) as origin.
   return h(Canvas, {
     canvas,
-    style: { size: { width: BAR_W, height: BAR_H }, margin: { left: at.x - 96, top: at.y - 96 } },
+    style: { size: { width: CANVAS_W, height: CANVAS_H }, margin: { left: at.x - GLOW_PAD - 96, top: at.y - GLOW_PAD - 96 } },
   });
 }
 
@@ -1375,6 +1648,5 @@ if (HAS_DPAD) {
 } else {
   mount(h(Stamina, {}), { surface: "hud", region: "top-left", id: "stamina", title: "Estamina RMX", margin: 96 });
 }
-diagnosticHud = mount(h(DiagnosticPanel, {}));
 
 
